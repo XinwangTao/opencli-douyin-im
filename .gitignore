@@ -18,3 +18,7 @@ desktop.ini
 # Verification artifacts
 out/
 *.out.json
+
+# autopost sent-registry: losing it means duplicate sends to a group, never commit it
+.autopost-state.json
+.autopost-state.json.tmp-*

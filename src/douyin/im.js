@@ -266,9 +266,15 @@ export async function loadConversations(page, remainingMs, commandLabel = 'douyi
     // conversation they were asked for is mounted. Without it the list is read
     // exactly as before (inbox / messages keep their full-collection behaviour).
     const matchText = String(options.matchText || '').trim();
+    // Additive `scanLimit` (group-send --limit-guard): bounds how many conversation
+    // rows the read-only lookup may collect. Absent = MAX_INBOX_LIMIT, i.e. the exact
+    // behaviour every existing caller already has.
+    const scanLimit = Number.isFinite(options.scanLimit) && options.scanLimit > 0
+        ? Math.floor(options.scanLimit)
+        : MAX_INBOX_LIMIT;
     const { paint, scroll, hard } = splitInboxBudget(Math.min(capMs, remainingMs(reserveMs)));
     const read = async (paintMs, scrollMs, hardMs) => requireEvaluateObject(
-        await page.evaluate(buildExtractInboxEvaluate(MAX_INBOX_LIMIT, paintMs, scrollMs, hardMs, matchText, maxPasses)),
+        await page.evaluate(buildExtractInboxEvaluate(scanLimit, paintMs, scrollMs, hardMs, matchText, maxPasses)),
         `${commandLabel} conversation list`,
     );
     let inbox = await read(paint, scroll, hard);
@@ -1467,6 +1473,601 @@ ${switchToSettings}
         tabs: tabLabels(),
         tabsInDom: domTabLabels(),
         url: hereUrl(),
+        bodyHead: bodyHead(),
+      };
+    })()
+  `;
+}
+
+// ---------------------------------------------------------------------------
+// Send surface (group-send) - the first command in this repo that writes.
+//
+// Everything below is written for one property first: one call may never post the
+// same message twice, and a caller must never be told "retry" when the message may
+// already be on the server. The chat editor is a Slate contenteditable
+// (data-slate-editor=true): assigning textContent/innerHTML does NOT reach its
+// model, so the only accepted way to type is document.execCommand('insertText'),
+// and the only honest proof that the model took it is the send button turning red.
+// Every step re-reads the DOM; nothing is assumed to have worked because the
+// previous call returned.
+// ---------------------------------------------------------------------------
+
+export const SEND_BUDGET_MS = 30000;
+/** Conservative cap: the front end declares no maxlength, the server limit is unverified. */
+export const MAX_SEND_CHARS = 500;
+/** A flow that gets less than this cannot open the chat and type safely. */
+export const MIN_SEND_FLOW_BUDGET_MS = 8000;
+export const SEND_ACTIVE_WAIT_MS = 2000;
+export const SEND_EDITOR_WAIT_MS = 6000;
+/** How long Slate gets to commit the inserted text (the button turning red). */
+export const SEND_INSERT_WAIT_MS = 2000;
+/** First click: give the new row this long before the fallback click is considered. */
+export const SEND_CLICK_VERIFY_WAIT_MS = 6000;
+/**
+ * The real verification window, measured from the FIRST click.
+ *
+ * 5s was measured to be a lie: a busy group pushes our row off the top within
+ * seconds and a slow client renders it late, so a delivered message was reported
+ * as "unknown" - and "unknown" is exactly what invites a duplicate send.
+ */
+export const SEND_VERIFY_WAIT_MS = 15000;
+/** Poll cadence inside that window: every poll re-scans the mounted rows. */
+export const SEND_VERIFY_POLL_MS = 300;
+
+/** How long the pane gets to swap to the target conversation before we refuse. */
+export const SEND_PANE_WAIT_MS = 3000;
+
+export const SEND_EDITOR_SELECTOR = 'div.messageEditorinputArea[contenteditable="true"][data-slate-editor="true"]';
+export const SEND_EDITOR_CONTAINER_SELECTOR = '[class*="messageEditorimChatEditorContainer"]';
+export const SEND_BUTTON_SELECTOR = 'svg.messageMsgInputpublishBtn.e2e-send-msg-btn';
+/** The only "this button is usable" marker: an extra class (there is no disabled attribute). */
+export const SEND_BUTTON_ENABLED_CLASS = 'messageMsgInputpublishRedBtn';
+export const SEND_RETRY_SELECTOR = '[class*="ContentSideSendStatusretry"]';
+export const MESSAGE_TEXT_SELECTOR = '[class*="TextMessageTextpureText"]';
+export const MESSAGE_ROW_ID_SELECTOR = '[data-message-server-id]';
+export const MESSAGE_BOX_SELECTOR = 'div[class*="messageMessageBoxmessageBox"][data-message-server-id]';
+
+/**
+ * Validate the text once, here, so every entry point (dry-run included) rejects an
+ * unusable message with the same exit code instead of failing mid-flow.
+ *
+ * Length is the raw JS string length, so an emoji counts 2: that makes the 500 cap
+ * stricter than a code-point count, never looser.
+ */
+export function normalizeSendText(value) {
+    const text = typeof value === 'string' ? value : String(value ?? '');
+    // A message made only of zero-width characters renders as an empty bubble, and
+    // trim() does not remove them.
+    const visible = text.replace(/[\u200b\u200c\u200d\ufeff]/g, '').trim();
+    if (!visible) {
+        throw new ArgumentError('douyin group-send requires a non-empty message text');
+    }
+    if (text.length > MAX_SEND_CHARS) {
+        throw new ArgumentError(
+            `douyin group-send text is ${text.length} chars, over the ${MAX_SEND_CHARS} limit `
+            + '(the front end has no maxlength, so this is a client-side guard)',
+        );
+    }
+    return text;
+}
+
+/** Browser-side helpers shared by the probe (read-only) and the send flow. */
+function sendFlowHelpersSnippet(name) {
+    return `
+      ${groupFlowHelpersSnippet(name)}
+      // Slate renders an empty paragraph as U+200B: strip zero-width characters
+      // before comparing, or both "is it empty" and "is it my text" are wrong.
+      const stripSendText = (v) => String(v == null ? '' : v).replace(/[\\u200b\\u200c\\u200d\\ufeff]/g, '').replace(/\\s+/g, ' ').trim();
+      // Verification compares with ALL whitespace removed: Douyin renders a multi-
+      // line message as several paragraphs, so textContent loses the line breaks.
+      // A false "unknown" out of that would invite a duplicate send.
+      const matchNorm = (v) => stripSendText(v).replace(/\\s+/g, '');
+      const editorSel = '${SEND_EDITOR_SELECTOR}';
+      const buttonSel = '${SEND_BUTTON_SELECTOR}';
+      const hasLayout = (node) => {
+        if (!node) return false;
+        const rect = node.getBoundingClientRect();
+        return rect.width > 0 && rect.height > 0;
+      };
+      // Layout is NOT a requirement for "the editor is there": in an occluded /
+      // backgrounded window Chrome defers layout of a freshly mounted node, so the
+      // same selector reports 1 hit and 0 visible and shows 756x44 seconds later
+      // (measured). Prefer the laid-out node, fall back to the single hit.
+      const firstOrVisible = (selector) => {
+        const nodes = Array.from(document.querySelectorAll(selector));
+        return nodes.find(hasLayout) || nodes[0] || null;
+      };
+      const findEditor = () => firstOrVisible(editorSel);
+      const findSendButton = () => firstOrVisible(buttonSel);
+      // Why the editor is missing has three different causes (wrong selector / not
+      // mounted yet / mounted at 0x0 in a backgrounded window); the counts below
+      // are what separates them without another round-trip.
+      const sendDiagnostics = () => ({
+        editor_sel_count: document.querySelectorAll(editorSel).length,
+        editor_visible_count: Array.from(document.querySelectorAll(editorSel)).filter(hasLayout).length,
+        button_sel_count: document.querySelectorAll(buttonSel).length,
+        doc_size: (document.documentElement ? document.documentElement.clientWidth : 0) + 'x'
+          + (document.documentElement ? document.documentElement.clientHeight : 0),
+        has_focus: document.hasFocus(),
+        in_iframe: window.top !== window.self,
+      });
+      const buttonEnabled = (btn) => {
+        if (!btn) return false;
+        if (btn.classList.contains('${SEND_BUTTON_ENABLED_CLASS}')) return true;
+        const opacity = Number.parseFloat(window.getComputedStyle(btn).opacity);
+        return Number.isFinite(opacity) && opacity >= 0.99;
+      };
+      // The list is column-reverse: the FIRST mounted row is the newest message.
+      const messageRows = () => {
+        const boxes = Array.from(document.querySelectorAll('${MESSAGE_BOX_SELECTOR}'));
+        return boxes.length ? boxes : Array.from(document.querySelectorAll('${MESSAGE_ROW_ID_SELECTOR}'));
+      };
+      const messageIdOf = (row) => String(row.getAttribute('data-message-server-id') || '');
+      const messageTextOf = (row) => {
+        const node = row.querySelector('${MESSAGE_TEXT_SELECTOR}');
+        return stripSendText(node ? node.textContent : '');
+      };
+      const retryMarkerCount = () => document.querySelectorAll('${SEND_RETRY_SELECTOR}').length;
+      const editorValue = (editor) => stripSendText(editor ? editor.textContent : '');
+      // Pane identity without layout: the mounted message ids belong to whichever
+      // conversation the pane is actually showing, so switching chats changes them.
+      const paneSignature = () => {
+        const rows = messageRows();
+        if (!rows.length) return '0|';
+        return rows.length + '|' + rows.slice(0, 3).map(messageIdOf).join(',');
+      };
+      // execCommand writes into the element that owns the selection, so the editor
+      // must really be focused - this is the same thing a user click does.
+      const focusEditor = (editor) => {
+        const container = editor.closest('${SEND_EDITOR_CONTAINER_SELECTOR}') || editor.parentElement;
+        if (container) clickEl(container);
+        if (document.activeElement !== editor) {
+          try { editor.focus(); } catch { /* verified by the caller */ }
+        }
+        if (document.activeElement !== editor) {
+          const range = document.createRange();
+          range.selectNodeContents(editor);
+          range.collapse(false);
+          const selection = window.getSelection();
+          selection.removeAllRanges();
+          selection.addRange(range);
+        }
+        return document.activeElement === editor;
+      };`;
+}
+
+/**
+ * Read-only probe of the send target: opens the conversation, then reports whether
+ * an editor and a send button exist and whether the editor is empty.
+ *
+ * It types NOTHING and clicks NO button: writing into the editor leaves a draft
+ * behind (.ConversationItemHintdraftHintTag proves drafts persist server-side), so
+ * a dry-run that "only previews" must not touch it either.
+ */
+export function buildSendTargetProbeEvaluate(name, rowIndex = -1, budgetMs = 7000) {
+    return `
+    (async () => {
+      ${sendFlowHelpersSnippet(name)}
+      const startedAt = Date.now();
+      const deadline = startedAt + ${budgetMs};
+      // The composer is a SINGLETON: it never reveals which conversation the pane
+      // behind it shows. When the target was not already open, the mounted message
+      // ids must change, or React has not swapped the pane and anything typed
+      // would land in the previous chat.
+      const prevActive = activeNow();
+      const prevSig = paneSignature();
+      if (!(await openTargetConversation(${rowIndex}))) {
+        return { ok: false, stage: 'open', reason: 'conversation-not-found', activeMatched: false, bodyHead: bodyHead() };
+      }
+      const activeUntil = Math.min(deadline, Date.now() + ${SEND_ACTIVE_WAIT_MS});
+      while (Date.now() < activeUntil && !nameMatches(activeNow())) await sleep(120);
+      const activeMatched = nameMatches(activeNow());
+      if (!nameMatches(prevActive)) {
+        const paneUntil = Math.min(deadline, Date.now() + ${SEND_PANE_WAIT_MS});
+        while (Date.now() < paneUntil && paneSignature() === prevSig) await sleep(120);
+        if (paneSignature() === prevSig) {
+          return {
+            ok: false, stage: 'pane', reason: 'pane-not-switched', activeMatched,
+            pane_sig: prevSig, url: location.href || '', bodyHead: bodyHead(), diagnostics: sendDiagnostics(),
+          };
+        }
+      }
+      let editor = findEditor();
+      const editorUntil = Math.min(deadline, Date.now() + ${SEND_EDITOR_WAIT_MS});
+      while (!editor && Date.now() < editorUntil) { await sleep(150); editor = findEditor(); }
+      if (!editor) {
+        const requiresAuth = ${LOGIN_WALL_PATTERN}.test(document.body ? document.body.innerText : '');
+        return {
+          ok: false,
+          stage: 'editor',
+          reason: requiresAuth ? 'requires-auth' : 'editor-missing',
+          requiresAuth,
+          activeMatched,
+          url: location.href || '',
+          bodyHead: bodyHead(),
+          diagnostics: sendDiagnostics(),
+        };
+      }
+      const button = findSendButton();
+      const draft = editorValue(editor);
+      return {
+        ok: true,
+        activeMatched,
+        group_name: activeNow(),
+        is_group_dom: Boolean(barNow()),
+        editor_found: true,
+        button_found: Boolean(button),
+        button_enabled: buttonEnabled(button),
+        editor_empty: draft === '',
+        draft_head: draft.slice(0, 60),
+        url: location.href || '',
+      };
+    })()
+  `;
+}
+
+/**
+ * The page-side "did our message land" scan, as source text: it is embedded in the
+ * send flow AND in the offline unit test, so the predicate the test proves is the one
+ * that ships (there is no second copy to drift).
+ *
+ * `beforeIds` is the SET of every server id mounted before the click: "new" means
+ * "not in that set", never "differs from the top row", so an identical message that
+ * was already in history can never be mistaken for this call.
+ */
+export function buildSendVerifyScanSnippet() {
+    return `
+      const scan = () => {
+        const rows = messageRows();
+        const fresh = rows.filter((row) => !beforeIds.has(messageIdOf(row)));
+        // Every fresh row whose text is ours, at WHATEVER position: in a live group
+        // another member's message lands above ours within seconds, so requiring the
+        // top row would report a delivered message as "unknown".
+        const mineRows = fresh.filter((row) => matchNorm(messageTextOf(row)) === textFlat);
+        const mine = mineRows.length ? mineRows[0] : null;
+        return {
+          rows: rows.length,
+          fresh: fresh.length,
+          topId: rows.length ? messageIdOf(rows[0]) : '',
+          mineId: mine ? messageIdOf(mine) : '',
+          mineCount: mineRows.length,
+          mineIds: mineRows.map(messageIdOf),
+          minePosition: mine ? rows.indexOf(mine) : -1,
+          mineRetry: mine ? Boolean(mine.querySelector('${SEND_RETRY_SELECTOR}')) : false,
+          retry: retryMarkerCount(),
+          editorValue: editorValue(editor),
+        };
+      };`;
+}
+
+/**
+ * Turn one scan into the honest verdicts. It deliberately lives as a plain function
+ * outside the page string and is embedded with Function.prototype.toString: the
+ * offline unit test calls this same function with a stub DOM, so the assertions run
+ * against shipped logic instead of a re-implementation.
+ *
+ * verdict: 'sent' | 'failed' | 'duplicated' | 'unknown'
+ *
+ * 'unknown' never means "failed": likely_sent=true means the editor was consumed, so
+ * the click very probably posted and the caller must look in the group first.
+ */
+export function decideSendOutcome(scan, ctx = {}) {
+    const retryBefore = Number.isFinite(ctx.retryBefore) ? ctx.retryBefore : 0;
+    // Two or more fresh rows carrying our text: this call posted twice.
+    if (scan.mineCount > 1) {
+        return { verdict: 'duplicated', reason: 'duplicated-send', duplicates: scan.mineCount, message_ids: scan.mineIds };
+    }
+    // Our own row carries Douyin's retry marker: Douyin says this one was not delivered.
+    if (scan.mineId && scan.mineRetry) {
+        return { verdict: 'failed', reason: 'send-failed', message_id: scan.mineId, retry: scan.retry };
+    }
+    if (scan.mineId) {
+        return {
+            verdict: 'sent',
+            message_id: scan.mineId,
+            // 1-based (1 = the newest row); the 0-based DOM index stays internal.
+            matched_position: scan.minePosition + 1,
+            editor_cleared: scan.editorValue === '',
+        };
+    }
+    // A retry marker that was not mounted before the click, with no row of ours yet:
+    // Douyin failed the send without rendering our text.
+    if (scan.retry > retryBefore) {
+        return { verdict: 'failed', reason: 'send-failed', message_id: '', retry: scan.retry, retry_before: retryBefore };
+    }
+    return {
+        verdict: 'unknown',
+        reason: scan.fresh > 0 ? 'unverified-after-new-rows' : 'unverified-no-new-message',
+        likely_sent: scan.editorValue === '',
+    };
+}
+
+/**
+ * The whole confirm sequence in ONE page round-trip: open the conversation, prove
+ * the pane belongs to it, focus the editor, type through Slate, wait for the button
+ * to turn red, click once, and prove a new message row with our text appeared.
+ *
+ * The returned `status` is the part that matters to the caller:
+ *   'nothing-sent' - failed before/at insert; nothing was posted (safe to retry)
+ *   'failed'       - Douyin's own retry marker on our row: definitely not delivered
+ *   'unknown'      - the click happened and no new row was seen: MAY have been sent
+ *   'duplicated'   - more than one fresh row carries our text: STOP, do not resend
+ * The caller must never turn 'unknown' into a retry.
+ */
+export function buildSendMessageFlowEvaluate(name, text, rowIndex = -1, budgetMs = 22000, timings = {}, replaceDraft = false) {
+    const activeWaitMs = Number.isFinite(timings.activeWaitMs) ? timings.activeWaitMs : SEND_ACTIVE_WAIT_MS;
+    const editorWaitMs = Number.isFinite(timings.editorWaitMs) ? timings.editorWaitMs : SEND_EDITOR_WAIT_MS;
+    const insertWaitMs = Number.isFinite(timings.insertWaitMs) ? timings.insertWaitMs : SEND_INSERT_WAIT_MS;
+    const clickVerifyMs = Number.isFinite(timings.clickVerifyMs) ? timings.clickVerifyMs : SEND_CLICK_VERIFY_WAIT_MS;
+    const verifyMs = Number.isFinite(timings.verifyMs) ? timings.verifyMs : SEND_VERIFY_WAIT_MS;
+    // A leftover draft from an earlier failed attempt must not block a resend, but
+    // clearing a REAL draft would destroy the user's text: only a draft that is
+    // literally this same message may be replaced, and only when asked to.
+    const replaceDraftFlag = replaceDraft === true;
+    return `
+    (async () => {
+      ${sendFlowHelpersSnippet(name)}
+      const startedAt = Date.now();
+      const deadline = startedAt + ${budgetMs};
+      const text = ${JSON.stringify(String(text))};
+      const textFlat = matchNorm(text);
+      const urlNow = () => (location.href || '');
+
+      // ---- 1. open the conversation -----------------------------------------
+      // Typing into a stale right pane would post into the previously open chat,
+      // so the ACTIVE conversation has to match AND the pane has to have swapped
+      // (the composer is a singleton, it does not identify its conversation).
+      const prevActive = activeNow();
+      const prevSig = paneSignature();
+      if (!(await openTargetConversation(${rowIndex}))) {
+        return { ok: false, stage: 'open', reason: 'conversation-not-found', status: 'nothing-sent', bodyHead: bodyHead() };
+      }
+      const activeUntil = Math.min(deadline, Date.now() + ${activeWaitMs});
+      while (Date.now() < activeUntil && !nameMatches(activeNow())) await sleep(120);
+      const activeMatched = nameMatches(activeNow());
+      if (!activeMatched) {
+        return {
+          ok: false, stage: 'open', reason: 'conversation-not-active', status: 'nothing-sent',
+          activeMatched, url: urlNow(), bodyHead: bodyHead(),
+        };
+      }
+      if (!nameMatches(prevActive)) {
+        const paneUntil = Math.min(deadline, Date.now() + ${SEND_PANE_WAIT_MS});
+        while (Date.now() < paneUntil && paneSignature() === prevSig) await sleep(120);
+        if (paneSignature() === prevSig) {
+          return {
+            ok: false, stage: 'pane', reason: 'pane-not-switched', status: 'nothing-sent',
+            activeMatched, pane_sig: prevSig, url: urlNow(), bodyHead: bodyHead(), diagnostics: sendDiagnostics(),
+          };
+        }
+      }
+
+      // ---- 2. pre-flight: nothing below this point has any side effect -------
+      let editor = findEditor();
+      const editorUntil = Math.min(deadline, Date.now() + ${editorWaitMs});
+      while (!editor && Date.now() < editorUntil) { await sleep(150); editor = findEditor(); }
+      if (!editor) {
+        const requiresAuth = ${LOGIN_WALL_PATTERN}.test(document.body ? document.body.innerText : '');
+        return {
+          ok: false, stage: 'editor', reason: requiresAuth ? 'requires-auth' : 'editor-missing',
+          status: 'nothing-sent', requiresAuth, activeMatched, url: urlNow(), bodyHead: bodyHead(),
+          diagnostics: sendDiagnostics(),
+        };
+      }
+      if (!findSendButton()) {
+        return {
+          ok: false, stage: 'button', reason: 'button-missing', status: 'nothing-sent',
+          activeMatched, url: urlNow(), bodyHead: bodyHead(),
+        };
+      }
+      // A draft already in the box belongs to the user: appending our text and
+      // clicking send would post draft+ours, and clearing it would destroy their
+      // text. Refuse - nothing is typed and nothing is sent. The one exception is
+      // a draft that IS this exact message (a previous attempt typed it and never
+      // clicked): with replaceDraft that copy is cleared, verified empty, and only
+      // then is our text typed. A different draft is never touched.
+      const draftBefore = editorValue(editor);
+      if (draftBefore) {
+        const sameAsOurs = matchNorm(draftBefore) === textFlat;
+        if (!(${replaceDraftFlag} && sameAsOurs)) {
+          return {
+            ok: false, stage: 'draft', reason: 'editor-has-draft', status: 'nothing-sent',
+            activeMatched, draft_head: draftBefore.slice(0, 60), draft_matches_text: sameAsOurs,
+            url: urlNow(),
+          };
+        }
+        try {
+          editor.focus();
+          document.execCommand('selectAll');
+          document.execCommand('delete');
+        } catch { /* read back below: the box must prove itself empty */ }
+        const draftLeft = editorValue(editor);
+        if (draftLeft !== '') {
+          return {
+            ok: false, stage: 'draft', reason: 'draft-not-cleared', status: 'nothing-sent',
+            activeMatched, draft_head: draftLeft.slice(0, 60), url: urlNow(),
+          };
+        }
+      }
+
+      // ---- 3. before-state: "new" is exact, not "differs from the top id" ----
+      const beforeIds = new Set(messageRows().map(messageIdOf));
+      const beforeTop = messageRows();
+      const beforeTopId = beforeTop.length ? messageIdOf(beforeTop[0]) : '';
+      const retryBefore = retryMarkerCount();
+
+      // ---- 4. focus ----------------------------------------------------------
+      if (!focusEditor(editor)) {
+        return {
+          ok: false, stage: 'focus', reason: 'editor-not-focused', status: 'nothing-sent',
+          activeMatched, url: urlNow(), bodyHead: bodyHead(),
+        };
+      }
+
+      // ---- 5. type through the Slate model ----------------------------------
+      let inserted = false;
+      try { inserted = document.execCommand('insertText', false, text); } catch { inserted = false; }
+
+      // ---- 6. wait for Slate to commit the text (the button turns red) ------
+      const insertUntil = Math.min(deadline, Date.now() + ${insertWaitMs});
+      while (Date.now() < insertUntil && !buttonEnabled(findSendButton())) await sleep(100);
+      const committed = buttonEnabled(findSendButton());
+      if (!committed) {
+        // The model never took the text, so nothing was sent. Clear what we typed
+        // and prove the box is empty again instead of leaving a draft behind.
+        try {
+          editor.focus();
+          document.execCommand('selectAll');
+          document.execCommand('delete');
+        } catch { /* the result below is read back regardless */ }
+        return {
+          ok: false, stage: 'insert', reason: 'input-not-committed', status: 'nothing-sent',
+          activeMatched, inserted, cleared: editorValue(editor) === '',
+          editor_head: editorValue(editor).slice(0, 60), url: urlNow(), bodyHead: bodyHead(),
+        };
+      }
+
+      // ---- 7/8. click once, then prove a new row with our text -------------
+      ${buildSendVerifyScanSnippet()}
+      // The verdict rule lives in exactly one place: this is the same function the
+      // offline unit test calls, embedded as source so the test proves shipped logic.
+      const decideOutcome = ${decideSendOutcome.toString()};
+
+      // One verification window, measured from the FIRST click. Two measured facts
+      // make the window the part that matters: a live group pushes our row off the top
+      // within seconds, and a slow client renders it late. Both turned a delivered
+      // message into "unknown" - and "unknown" is what invites a duplicate send.
+      const verifyWindowMs = Math.max(4000, Math.min(${verifyMs}, 15000));
+      const pollSend = async (stopAt) => {
+        let s = scan();
+        while (Date.now() < stopAt && !s.mineId) {
+          await sleep(${SEND_VERIFY_POLL_MS});
+          s = scan();
+        }
+        return s;
+      };
+
+      let clicks = 0;
+      // The send control is an <svg class="messageMsgInputpublishBtn e2e-send-msg-btn">:
+      // SVGElement has no .click(), so calling it throws instead of clicking. Mirror
+      // the conversation-row click: the same five events, same centre-of-rect coords,
+      // so Douyin's React onClick sees a real-looking pointer. A false return or a
+      // cancelled event is recorded, never assumed to have landed.
+      const fireSendClick = (btn) => {
+        if (!btn) return { mode: 'missing', prevented: false };
+        const rect = btn.getBoundingClientRect();
+        const init = {
+          bubbles: true,
+          cancelable: true,
+          view: window,
+          clientX: Math.round(rect.left + rect.width / 2),
+          clientY: Math.round(rect.top + rect.height / 2),
+          button: 0,
+        };
+        if (typeof btn.click === 'function') {
+          btn.click();
+          return { mode: 'html-click', prevented: false };
+        }
+        const events = {};
+        ['pointerdown', 'mousedown', 'pointerup', 'mouseup', 'click']
+          .forEach((type) => { events[type] = btn.dispatchEvent(new MouseEvent(type, init)) === false; });
+        return { mode: 'events', prevented: events.click === true, events };
+      };
+      const sendButton = findSendButton();
+      if (!sendButton) {
+        return {
+          ok: false, stage: 'button', reason: 'button-missing', status: 'nothing-sent',
+          activeMatched, url: urlNow(), bodyHead: bodyHead(),
+        };
+      }
+      let clickInfo = fireSendClick(sendButton);
+      clicks += 1;
+      const firstClickAt = Date.now();
+      // Where polling stops: the 15s window, but never past this flow's own budget
+      // (budgetMs + 2s grace, itself under COMMAND_BUDGET_MS 25s and far below the
+      // 60s kill), with a 4s floor so even a click made late sees its own result.
+      const verifyStopAt = Math.min(
+        firstClickAt + verifyWindowMs,
+        Math.max(startedAt + ${budgetMs} + 2000, firstClickAt + 4000),
+        startedAt + ${COMMAND_BUDGET_MS},
+      );
+      let state = await pollSend(Math.min(verifyStopAt, firstClickAt + ${clickVerifyMs}));
+      // The fallback click covers the case where a synthetic .click() is swallowed by
+      // the svg handler. It is only allowed while the editor STILL holds exactly our
+      // text AND the button is STILL enabled: a send that went through clears the
+      // editor, so this guard is what stops a slow render becoming a duplicate.
+      // Polling then continues to the end of the window whatever happened - an empty
+      // editor with no row yet is the "very probably sent" case, not the moment to
+      // stop looking.
+      if (!state.mineId) {
+        const stillOurs = matchNorm(editorValue(editor)) === textFlat;
+        const fallbackButton = findSendButton();
+        if (stillOurs && buttonEnabled(fallbackButton) && verifyStopAt - Date.now() > 1500) {
+          clickInfo = fireSendClick(fallbackButton);
+          clicks += 1;
+        }
+        state = await pollSend(verifyStopAt);
+      }
+      const outcome = decideOutcome(state, { retryBefore });
+
+      // More than one fresh row with our text: this call delivered twice. Say so
+      // loudly and stop - the caller must not "fix" it with another send.
+      if (outcome.verdict === 'duplicated') {
+        return {
+          ok: false, stage: 'verify', reason: 'duplicated-send', status: 'duplicated',
+          duplicated: true, activeMatched, clicks, duplicates: outcome.duplicates,
+          message_ids: outcome.message_ids, click_mode: clickInfo.mode,
+          editor_head: state.editorValue.slice(0, 60), elapsed_ms: Date.now() - startedAt,
+          url: urlNow(),
+        };
+      }
+
+      if (outcome.verdict === 'failed') {
+        return {
+          ok: false, stage: 'verify', reason: 'send-failed', status: 'failed', activeMatched,
+          clicks, message_id: outcome.message_id, retry: outcome.retry,
+          retry_before: retryBefore, click_mode: clickInfo.mode,
+          elapsed_ms: Date.now() - startedAt, url: urlNow(),
+        };
+      }
+
+      if (outcome.verdict === 'sent') {
+        return {
+          ok: true,
+          status: 'sent',
+          message_id: outcome.message_id,
+          // 1 = newest row. The position is REPORTED, never required: a row at
+          // position 2 or 3 is a delivered message, not an unknown one.
+          matched_position: outcome.matched_position,
+          clicks,
+          editor_cleared: outcome.editor_cleared,
+          elapsed_ms: Date.now() - startedAt,
+        };
+      }
+
+      // Nothing matched inside the window. Still never "failed": the click happened.
+      return {
+        ok: false,
+        stage: 'verify',
+        reason: outcome.reason,
+        status: 'unknown',
+        // editorValue === '' means the page consumed the click, so the message very
+        // probably posted and only the row has not rendered. Calling that a plain
+        // "unknown, feel free to retry" is how duplicates happen.
+        likely_sent: outcome.likely_sent,
+        editor_cleared: state.editorValue === '',
+        activeMatched,
+        clicks,
+        click_mode: clickInfo.mode,
+        click_prevented: clickInfo.prevented,
+        fresh_rows: state.fresh,
+        retry: state.retry,
+        retry_before: retryBefore,
+        top_id: state.topId,
+        before_top_id: beforeTopId,
+        editor_head: state.editorValue.slice(0, 60),
+        elapsed_ms: Date.now() - startedAt,
+        url: urlNow(),
         bodyHead: bodyHead(),
       };
     })()
