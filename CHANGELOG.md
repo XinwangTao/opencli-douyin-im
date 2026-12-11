@@ -1,0 +1,56 @@
+# CHANGELOG
+
+最后更新：2026-12-11
+
+倒序。版本从 `0.1.0` 起；同一天内按修复轮次递增。
+
+## 0.3.1 — 2026-12-11（修复轮 5：假阴性）
+
+- 修：**「是群但面板没渲染」不再被说成「不是群」**。右侧 tab 条在 DOM 里但布局为 0×0 时，旧代码走 `not-group` → `exit 2`；现在分离为 `panel-not-rendered` → `exit 66`，hint 明写「是群聊，这是渲染/时序问题」。
+- 修：**等面板 0ms 的假阴性**。冷导航把 25s 预算吃光后 `remainingMs` 为 0，所有等待立即返回 → 直接 `member-overview-missing`。flow 预算加地板，拿不到预算时报 `stage=flow-budget`（「不是群的问题」）。
+- 增：失败时的**有界重试 1 次**（剩余 ≥3s，或硬余量 ≥6s），先「聊天→设置」弹跳重挂载；仍失败才 `exit 66`，不硬拖到 60s 强杀。
+- 增：hint 必带 stage / reason / 已重试次数 / 暖标签是否复用 + 导航前 URL / tab 条三态 / 页面文字。
+- 实测：background `--limit 3` ×5 全 0（2.1~6.5s）；foreground ×3 全 0（2.2~7.0s）。
+
+## 0.3.0 — 2026-12-11（修复轮 4：成员精确去重）
+
+- 增：`group-members` 新增 `user_id` 列（`role` 之后、`total` 之前），从 React fiber 的 `participant.userId` 读。
+- 改：去重键由 `name+role` 改为降级链 **`userId` → `secUid` → `name+role`**；`user_id` 列只放 `userId`，**不拿 `secUid` 冒充**（取不到就是空串）。
+- 修：fiber 取法实测为「行元素本身 + `__reactFiber$… → .return → .return.memoizedProps.participant`」，即 **depth 2**；实现上不写死，试 via 0~2 × depth 0~7。
+- 修：`--limit 500` 的时间口子——首趟已用满滚动趟预算且已拿到 ≥10 行时不再重挂载（25.9s → 16.1s，行数 100 → 109）。
+- 实测：`group-members Pcb` 50 行 8.7~10.0s，50/50 行有 `user_id`，`total=500`、`truncated=true`；连跑 2 次 uid 集合完全相同；`38 人的群` `truncated=false`。
+
+## 0.2.2 — 2026-12-11（修复轮 3：超时 + 静默不全）
+
+- 改：4 条命令统一 `siteSession:'persistent'`，共用暖标签 `site:douyin`，省掉每次 `/chat` 冷导航（7~40s）；`--site-session ephemeral` 可退回一次性标签。
+- 改：群命令把「点会话→等切换→点 tab→等面板→抽取」合成**一趟** `evaluate`，减少扩展往返。
+- 增：`group-members` 新增 `total`（面板标题 `群成员(500)`）与 `truncated`（`collected < total`），修「500 人群只回 4 行却 `truncated=false`」的静默不全。
+- 增：`group-announcements` 也加 `truncated`（`cardsInDom > items.length`）。
+- 修：复用暖标签时旧群面板还在 DOM 里，`total` 会读成别的群的人数（实测 914）；现在只认**有布局**的那一个面板/标题/卡片。
+- 修：会话列表采集前先 `scrollTop=0`，否则暖标签停在底部会漏掉最上面的会话（顺带修好 `messages "Pcb"` 找不到）。
+- 增：`OPENCLI_DY_DEBUG=1` 打每阶段耗时；`guardBudget()` 在导航/列表阶段超预算时直接 66，避免拖到 75。
+- 实测：`group-members Pcb` 50 行 8.4~10.3s；`group-announcements Pcb` 2 条 2.7~3.3s；`inbox --unread` 3.8s。
+
+## 0.2.1 — 2026-12-11（修复轮 2：静默截断 + 滚动方向）
+
+- 修：**会话列表静默截断**。列表是真虚拟滚动（只挂约 11 行），改为向上找 `overflow-y` 且 `scrollHeight > clientHeight+20` 的祖先当滚动容器，每轮 `scrollTop += clientHeight` + dispatch scroll + 等 700ms，最多 3 轮，按会话名去重累积；新增 `truncated` 列（`false` = 已翻到底）。
+- 修：**消息滚动方向反了**。消息区是 `column-reverse`，更早历史在**负** scrollTop（实测 `[-6716, 1]`）；旧代码写正值被夹到 1px，等于没滚。改 `scrollTop = before - clientHeight`，`after === before` 立即 break。
+- 修：旧页合并改「最长重叠 prepend」，不再把连发的两条 `OK` 误合。
+- 修：登录态只在「一行都没采到」时才用整页 body 兜底，私信正文里的「立即登录」不再误判成 `exit 77`。
+- 修：纯数字 target 先按名字精确→子串匹配，都匹配不到才回退 index；index 越界改抛 `ArgumentError`（`exit 2`）。
+- 实测：`inbox --limit 50 -f json` 11 行 → 14 行；`messages "Pcb" --limit 40` 15 行 → 40 行。
+
+## 0.2.0 — 2026-12-11（群命令 + `--unread`）
+
+- 新增 `opencli douyin group-announcements <关键词|index> [--limit N]`（默认 20，1~200），输出 `index,publisher,time,text,truncated`。
+- 新增 `opencli douyin group-members <关键词|index> [--limit N]`（默认 50，1~500），输出 `index,name,role,user_id,total,truncated`。
+- 新增 `opencli douyin inbox --unread`：只留有未读的会话；过滤后为空 → `exit 66`，hint 说明已采集条数与 `truncated`（未读可能在未加载部分）。
+- 改：`<target>` 解析抽到 `im.js` 的 `resolveConversationRow()`，`messages` / 两条群命令共用一份。
+- 改：非群目标（1:1 私信 / 右侧无 tab 条）→ `exit 2` + 可用群名；未登录 → `77`；面板空 → `66` 带上下文。
+
+## 0.1.0 — 2026-12-11（建项目）
+
+- 新增 `opencli douyin inbox [--limit N]`（默认 20，1~100），输出 `index,name,last_message,time,unread,type,truncated`。
+- 新增 `opencli douyin messages <关键词|index> [--limit N]`（默认 20，1~200），输出 `index,sender,text,kind`。
+- 实现方式：用户覆盖层 `~/.opencli/clis/douyin/`（`im.js` 共享 helper + 命令各一文件），**不改 npm 包**；删文件即恢复。
+- 4 条命令均 `access:read`：只点开/滚动，不发消息；唯一副作用是点开会话会把该会话标为已读。

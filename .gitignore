@@ -1,0 +1,20 @@
+# Dependencies (the adapters have none of their own; kept for safety)
+node_modules/
+package-lock.json
+
+# Local runtime leftovers
+*.log
+*.tmp
+.tmp/
+tmp/
+
+# OS / editor noise
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/
+
+# Verification artifacts
+out/
+*.out.json

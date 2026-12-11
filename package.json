@@ -1,0 +1,20 @@
+{
+  "name": "opencli-douyin-im",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Read-only Douyin IM (inbox / messages / group announcements / group members) adapters for opencli",
+  "type": "module",
+  "license": "UNLICENSED",
+  "engines": {
+    "node": ">=18"
+  },
+  "files": [
+    "src",
+    "scripts"
+  ],
+  "scripts": {
+    "install": "pwsh -NoProfile -File scripts/install.ps1",
+    "uninstall": "pwsh -NoProfile -File scripts/uninstall.ps1",
+    "verify": "pwsh -NoProfile -File scripts/verify.ps1"
+  }
+}
