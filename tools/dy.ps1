@@ -16,6 +16,14 @@
 #
 # Exit codes are forwarded from opencli (0 ok / 2 argument / 66 empty / 77 auth /
 # 75 timeout). `dy unread` turns 66 ("no unread") into a friendly message + 0.
+#
+# Cold start: when no warm tab exists yet, the first `/chat` navigation takes
+# 7~64s while the adapter budget is 25s, so the very first browser command tends
+# to fail with exit 66 (hint mentions ensureChatPage). The data commands therefore
+# retry ONCE, in place and still holding the lock, and only for that narrow shape
+# (exit 66 + a cold-start hint). If the retry also fails, warm the tab by hand:
+#   opencli douyin inbox --window foreground
+# and retry.
 
 $ErrorActionPreference = 'Stop'
 if (Get-Variable -Name PSNativeCommandUseErrorActionPreference -ErrorAction SilentlyContinue) {
@@ -63,7 +71,10 @@ dy - 抖音 IM 只读命令的统一入口（底层是 opencli douyin 的 4 条�
 运行前提（很重要）:
   * 4 条命令共用一个暖标签。本工具用目录锁 %USERPROFILE%\.opencli\dy-im.lock
     串行化：拿不到锁最多等 180s；锁存在超过 5 分钟视为 stale，警告后强删再抢。
-  * 冷启动要付 7~40s 首次导航，第一次慢是正常的。
+  * 冷启动要付 7~64s 首次导航，第一次慢是正常的。
+  * 暖标签不存在时，数据命令（inbox/unread/messages/notices/members）遇到
+    「exit 66 + 冷启动 hint」会自动重试 1 次（仍在锁内）。若重试后仍是 66，
+    先手动暖标签再重试：opencli douyin inbox --window foreground
   * 后台标签被 Chrome 节流会变成 26~70s 甚至 exit 75：先 --window foreground 跑一次。
   * 纯只读：不发送、不回复、不改任何设置。
 
@@ -154,6 +165,43 @@ function Get-DyOpencliCommand {
     $cmd = Get-Command opencli -ErrorAction SilentlyContinue
     if ($cmd) { return $cmd.Source }
     return $null
+}
+
+# -------------------------------------------------------- cold start retry ----
+
+# Narrow on purpose. Only `exit 66` that ALSO carries an adapter cold-start hint is
+# retried: a plain 66 ("no data") must not be retried, and 75/77 must never be.
+# Three markers because the hint has changed wording across adapter revisions.
+$script:ColdStartMarkers = @(
+    'ensureChatPage',
+    '页面在时间预算内没准备好',
+    '冷导航'
+)
+
+function Test-DyColdStartFailure {
+    param([int]$Code, [string[]]$Lines)
+
+    if ($Code -ne 66) { return $false }
+    $text = [string]::Join("`n", @($Lines | Where-Object { $null -ne $_ }))
+    if ([string]::IsNullOrEmpty($text)) { return $false }
+    foreach ($marker in $script:ColdStartMarkers) {
+        if ($text.IndexOf($marker, [System.StringComparison]::OrdinalIgnoreCase) -ge 0) {
+            return $true
+        }
+    }
+    return $false
+}
+
+function Invoke-DyOpencliCapture {
+    # Capture stdout+stderr together so a cold-start 66 can be recognised; the
+    # caller re-emits every line afterwards, so visible output is unchanged and
+    # -Json still prints exactly ONE envelope (the failed attempt is dropped).
+    param([string]$Opencli, [string[]]$Arguments)
+
+    $lines = @(& $Opencli @Arguments 2>&1 | ForEach-Object { "$_" })
+    $code = $LASTEXITCODE
+    if ($null -eq $code) { $code = 1 }
+    return [pscustomobject]@{ Lines = $lines; Code = [int]$code }
 }
 
 # ---------------------------------------------------------------- doctor ------
@@ -561,9 +609,6 @@ if ($isData) {
     if ($limit) { $fullArgs.Add('--limit'); $fullArgs.Add([string]$limit) }
     $fullArgs.Add('-f'); $fullArgs.Add($format)
 
-    # JSON output must be JSON only; unread must be able to swallow the 66 envelope.
-    $capture = ($format -eq 'json') -or $isUnread
-
     $lockHeld = $false
     $code = 0
     try {
@@ -577,36 +622,52 @@ if ($isData) {
 
         $env:OPENCLI_BROWSER_COMMAND_TIMEOUT = [string]$timeoutSec
 
-        if ($capture) {
-            $lines = @(& $opencli @fullArgs 2>&1 | ForEach-Object { "$_" })
-            $code = $LASTEXITCODE
-
-            if ($isUnread -and $code -eq 66) {
-                if ($format -eq 'json') {
-                    Write-Output '{"ok":true,"data":[],"note":"没有未读"}'
-                }
-                else {
-                    Write-Output '没有未读（inbox --unread 返回 exit 66 / EMPTY_RESULT）'
-                }
-                $code = 0
+        # Always capture (see Invoke-DyOpencliCapture) because a cold start can only
+        # be recognised from the output. The retry stays INSIDE this lock on purpose:
+        # releasing it would let another dy/verify process steal the warm tab between
+        # the two attempts. At most 2 invocations total, never a loop.
+        $lines = @()
+        $code = 0
+        $coldStart = $false
+        for ($attempt = 1; $attempt -le 2; $attempt++) {
+            $run = Invoke-DyOpencliCapture -Opencli $opencli -Arguments $fullArgs
+            $lines = @($run.Lines)
+            $code = $run.Code
+            $coldStart = Test-DyColdStartFailure -Code $code -Lines $lines
+            if (-not $coldStart) { break }
+            if ($attempt -eq 1) {
+                [Console]::Error.WriteLine('[dy] 冷启动未在预算内就绪（暖标签缺失），自动重试 1 次…')
+                continue
             }
-            elseif ($format -eq 'json') {
-                $jsonLine = $lines | Where-Object { $_.TrimStart().StartsWith('{"ok"') } | Select-Object -First 1
-                if ($jsonLine) {
-                    Write-Output $jsonLine
-                }
-                else {
-                    # No envelope found: never swallow the real output, surface it as-is.
-                    $lines | ForEach-Object { Write-Output $_ }
-                }
+            # Attempt 2 cold-failed too: exit 66 and the original hint are forwarded
+            # unchanged below (nothing is swallowed).
+            [Console]::Error.WriteLine('[dy] 冷启动重试后仍未就绪；先手动跑 opencli douyin inbox --window foreground 暖标签，再重试。')
+        }
+
+        # `dy unread` maps a plain 66 ("no unread") to a friendly message + 0 — but a
+        # cold-start 66 is a real failure, NOT "no unread", so that branch must not
+        # swallow it (otherwise a broken warm tab looks like an empty inbox).
+        if ($isUnread -and $code -eq 66 -and -not $coldStart) {
+            if ($format -eq 'json') {
+                Write-Output '{"ok":true,"data":[],"note":"没有未读"}'
             }
             else {
+                Write-Output '没有未读（inbox --unread 返回 exit 66 / EMPTY_RESULT）'
+            }
+            $code = 0
+        }
+        elseif ($format -eq 'json') {
+            $jsonLine = $lines | Where-Object { $_.TrimStart().StartsWith('{"ok"') } | Select-Object -First 1
+            if ($jsonLine) {
+                Write-Output $jsonLine
+            }
+            else {
+                # No envelope found: never swallow the real output, surface it as-is.
                 $lines | ForEach-Object { Write-Output $_ }
             }
         }
         else {
-            & $opencli @fullArgs
-            $code = $LASTEXITCODE
+            $lines | ForEach-Object { Write-Output $_ }
         }
     }
     finally {

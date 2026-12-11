@@ -46,6 +46,8 @@ const USAGE = `tools\\digest.mjs — 抖音 IM 每日摘要（只读）
 做什么:
   * 串行跑：douyin inbox → douyin inbox --unread（66 视为没有未读）
     → 每个未读群跑一次 group-announcements（最多 ${MAX_GROUPS} 个群）
+  * 第一步 inbox 若遇「exit 66 + 冷启动 hint（ensureChatPage 等）」会自动重试 1 次；
+    仍失败才算读取失败（其它步骤不加重试）
   * 输出三段：## 未读（N） / ## 群公告（最近） / ## 健康（每条命令的耗时与退出码）
   * 同一把目录锁 %USERPROFILE%\\.opencli\\dy-im.lock：最多等 ${LOCK_TIMEOUT_SEC}s，
     锁存在超过 ${LOCK_STALE_SEC / 60} 分钟视为 stale 强删
@@ -238,9 +240,22 @@ function runCli(args, browserTimeoutSec) {
     const ms = Date.now() - started;
     const timedOut = res.error && res.error.code === 'ETIMEDOUT';
     const code = timedOut ? 124 : Number.isInteger(res.status) ? res.status : 1;
-    const env = parseEnvelope(`${res.stdout || ''}\n${res.stderr || ''}`);
+    const raw = `${res.stdout || ''}\n${res.stderr || ''}`;
+    const env = parseEnvelope(raw);
     const rows = env && env.ok === true && Array.isArray(env.data) ? env.data : [];
-    return { args, code, ms, env, rows, timedOut, spawnError: timedOut ? null : res.error || null };
+    return { args, code, ms, env, rows, timedOut, raw, spawnError: timedOut ? null : res.error || null };
+}
+
+// A cold `/chat` navigation (no warm tab yet) blows the adapter's 25s budget and
+// comes back as exit 66 + an ensureChatPage hint. Only that narrow shape is retried,
+// and only for the digest's first call (inbox) — later steps keep the old behaviour.
+const COLD_START_MARKERS = ['ensureChatPage', '页面在时间预算内没准备好', '冷导航'];
+
+function isColdStartFailure(result) {
+    if (!result || result.code !== 66) return false;
+    const text = String(result.raw || '').toLowerCase();
+    if (!text) return false;
+    return COLD_START_MARKERS.some((marker) => text.includes(marker.toLowerCase()));
 }
 
 // ------------------------------------------------------------------ format ---
@@ -299,7 +314,23 @@ function buildDigest(opts) {
         return result;
     };
 
-    const inbox = run(['douyin', 'inbox', '-f', 'json']);
+    // First browser call of the digest: `inbox` is what warms the tab, so it is the
+    // call most likely to hit the cold-start 66. Retry it exactly once; if the retry
+    // fails too, fall through to the normal "read failed" digest (hint stays in 健康).
+    const runFirst = (args) => {
+        let result = run(args);
+        if (!isColdStartFailure(result)) return result;
+        process.stderr.write('[digest] 冷启动未在预算内就绪（暖标签缺失），自动重试 1 次…\n');
+        result = run(args);
+        if (isColdStartFailure(result)) {
+            process.stderr.write(
+                '[digest] 冷启动重试后仍未就绪；先手动跑 opencli douyin inbox --window foreground 暖标签。\n',
+            );
+        }
+        return result;
+    };
+
+    const inbox = runFirst(['douyin', 'inbox', '-f', 'json']);
     const lines = [];
     lines.push(`# 抖音 IM 摘要 ${stamp(new Date())}`);
     lines.push('');

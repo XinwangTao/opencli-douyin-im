@@ -4,6 +4,15 @@
 
 倒序。版本从 `0.1.0` 起；同一天内按修复轮次递增。
 
+## 0.4.0 — 2026-12-11（项目化 + 冷启动兜底）
+
+- 增：独立仓库 `opencli-douyin-im`。`src/douyin/` 固化 5 个适配器；`scripts/` 提供 install / uninstall / verify / sync-back；`tools/` 提供 `dy.ps1` 统一入口与 `digest.mjs` 每日摘要；`docs/` 收 README 之外的手册、技术底稿与 6 篇探证原稿。
+- 增：跨脚本共享串行锁 `~/.opencli/dy-im.lock`（install/uninstall 不加锁，verify 与所有浏览器命令加锁；180s 轮询，>300s 判 stale）。
+- 修：**冷启动必然失败一次**。暖标签缺失时 `/chat` 冷导航要 7~64s，适配器 25s 预算内必然 `exit 66`（实测 `ensureChatPage 已用 29029ms`、`64069ms`）。`dy.ps1` 与 `digest.mjs` 第一步现在做**窄判定重试 1 次**：`exitCode==66` 且 hint 含 `ensureChatPage` / `页面在时间预算内没准备好` / `冷导航`。
+  - `unread` 的「66 = 没有未读」只在**非冷启动特征**时生效，否则会吞掉真实失败。
+  - 最多 2 次调用，重试在锁内原地进行。
+- 实测：`opencli browser close --session site:douyin` 强制冷标签后，`dy.ps1 members Pcb -Limit 3 -Json` → 打一行重试提示后 `exit 0` 返回 3 行。
+
 ## 0.3.1 — 2026-12-11（修复轮 5：假阴性）
 
 - 修：**「是群但面板没渲染」不再被说成「不是群」**。右侧 tab 条在 DOM 里但布局为 0×0 时，旧代码走 `not-group` → `exit 2`；现在分离为 `panel-not-rendered` → `exit 66`，hint 明写「是群聊，这是渲染/时序问题」。
