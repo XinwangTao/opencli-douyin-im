@@ -1,8 +1,9 @@
-﻿# uninstall.ps1 - remove ONLY the five adapters this repo owns from a target dir.
+﻿# uninstall.ps1 - remove ONLY the seven adapters this repo owns from a target dir.
 #
 # Safety rules:
 #   * It deletes exactly im.js / inbox.js / messages.js / group-announcements.js /
-#     group-members.js. Nothing else is enumerated, globbed or removed.
+#     group-members.js / comments.js / group-send.js. Nothing else is enumerated,
+#     globbed or removed.
 #   * A file that no longer matches the repo copy (hand-edited in the install dir)
 #     is kept unless -Force is given, so local fixes are never lost silently.
 #   * NEVER use `opencli adapter reset douyin` instead of this script: reset wipes
@@ -33,7 +34,7 @@ Write-DyImBanner 'uninstall douyin IM adapters'
 if ($DryRun) { Write-Host '(dry run: nothing will be deleted)' -ForegroundColor Cyan }
 Write-Host "repo : $repoRoot"
 Write-Host "dest : $Target"
-Write-Host 'scope: 5 files only (im.js, inbox.js, messages.js, group-announcements.js, group-members.js)'
+Write-Host 'scope: 7 files only (im.js, inbox.js, messages.js, group-announcements.js, group-members.js, comments.js, group-send.js)'
 
 if (-not (Test-Path -LiteralPath $Target -PathType Container)) {
     Write-Host ''
@@ -98,7 +99,7 @@ if ($others -contains 'hotlist.js') {
 Write-Host ''
 Write-Host '  DO NOT run `opencli adapter reset douyin` to undo this install:' -ForegroundColor Yellow
 Write-Host '  reset removes EVERY user adapter in that directory (hotlist.js, detail.js,' -ForegroundColor Yellow
-Write-Host '  publish.js, ...), not just the five this repo ships.' -ForegroundColor Yellow
+Write-Host '  publish.js, ...), not just the seven this repo ships.' -ForegroundColor Yellow
 
 if ($DryRun) {
     Write-Host ''

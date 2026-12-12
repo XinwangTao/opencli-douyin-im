@@ -18,15 +18,19 @@ $script:DyImAdapterFiles = @(
     'inbox.js',
     'messages.js',
     'group-announcements.js',
-    'group-members.js'
+    'group-members.js',
+    'comments.js',
+    'group-send.js'
 )
 
-# The four adapters that register a CLI command (im.js is a shared helper only).
+# The six adapters that register a CLI command (im.js is a shared helper only).
 $script:DyImBrowserCommands = @(
     'inbox',
     'messages',
     'group-announcements',
-    'group-members'
+    'group-members',
+    'comments',
+    'group-send'
 )
 
 $script:DyImTimeoutEnvVar = 'OPENCLI_BROWSER_COMMAND_TIMEOUT'

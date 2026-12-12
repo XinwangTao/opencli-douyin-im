@@ -1,8 +1,16 @@
 # CHANGELOG
 
-最后更新：2026-12-11
+最后更新：2026-12-12
 
 倒序。版本从 `0.1.0` 起；同一天内按修复轮次递增。
+
+## 0.5.0 — 2026-12-12（读评论 + 群发 + 回复移出 + 清单修补）
+
+- 增：`opencli douyin comments <视频ID|链接|短链> [--limit N] [--all] [--with-replies]`（只读）。在已登录页面内调签名接口、分页翻完；`--limit` 默认 50（1~500），`--all` 翻到 `has_more=0`；输出 `index,cid,user,text,likes,replies,time,ip,pinned,author_digged,reply_preview,total,has_more`，`-f table` 可用。
+- 增：`opencli douyin group-send <关键词|index> "<文本>" [--confirm]`（write，本仓库唯一写命令）。默认 dry-run：只做只读检查（输入框/发送键/字数），不输入、不点发送；`--confirm` 一次只发一条、不自动重试。已在真实场景验证发过 1 条。
+- 移：`comment-reply` 从 `src/douyin/` 移入 `wip/`，**未启用**（用户决定评论只读；且提交路径从未真发验证，只验到 dry-run + 输入可用）。`wip/README.md` 留下重做必读的实测结论：评论区是 Draft.js、`execCommand('insertText')` 会双写且残留裸文本节点、只能走 CDP `Input.insertText`、提交键无 `disabled`（空态 `display:none`+0×0 / 非空 `display:block`+36×36+class `jfGCpJo0`）、评论项无 id 靠「昵称+正文」反查。
+- 修：`scripts/_common.ps1` 清单遗漏 —— `comments.js` / `group-send.js` 之前没被 install/uninstall 管理，`verify.ps1` 的对齐检查也漏。`$script:DyImAdapterFiles` 5→7、`$script:DyImBrowserCommands` 4→6，两者都**不含** `comment-reply`。
+- 改：`README.md` / `docs/USAGE.md` 同步为 6 条命令 / 7 个文件，并补「评论回复未启用，源码在 `wip/`」。
 
 ## 0.4.0 — 2026-12-11（项目化 + 冷启动兜底）
 

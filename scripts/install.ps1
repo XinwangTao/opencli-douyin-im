@@ -1,9 +1,9 @@
 ﻿# install.ps1 - copy the repo's Douyin IM adapters into the opencli user CLI dir.
 #
-# Copies ONLY the five files this repo owns (im.js / inbox.js / messages.js /
-# group-announcements.js / group-members.js). Every other adapter in the target
-# directory (hotlist.js, detail.js, publish.js, ...) is a user-local override and
-# is never touched, moved or deleted by this script.
+# Copies ONLY the seven files this repo owns (im.js / inbox.js / messages.js /
+# group-announcements.js / group-members.js / comments.js / group-send.js). Every
+# other adapter in the target directory (hotlist.js, detail.js, publish.js, ...)
+# is a user-local override and is never touched, moved or deleted by this script.
 #
 # Static validation only: `opencli adapter check` never opens a browser, and this
 # script refuses to run inbox/messages/group-* (that is verify.ps1's job).

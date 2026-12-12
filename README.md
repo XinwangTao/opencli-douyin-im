@@ -1,10 +1,10 @@
 # opencli-douyin-im
 
-最后更新：2026-12-11
+最后更新：2026-12-12
 
-给 [opencli](https://www.npmjs.com/package/@jackwener/opencli) 加 4 条**只读**抖音 IM 命令：列会话、读消息、读群公告、读群成员。
+给 [opencli](https://www.npmjs.com/package/@jackwener/opencli) 加 6 条抖音命令：5 条**只读**（列会话、读消息、读群公告、读群成员、读视频评论）+ 1 条**写**（`group-send` 群发/私信一条纯文本，默认 dry-run）。
 
-实现方式是**用户覆盖层**（`~/.opencli/clis/douyin/`）：npm 包 `@jackwener/opencli` 一个字节没改，删掉 5 个文件即恢复原状。全程只点开/滚动，**不发消息**。
+实现方式是**用户覆盖层**（`~/.opencli/clis/douyin/`）：npm 包 `@jackwener/opencli` 一个字节没改，删掉 7 个文件即恢复原状。只读命令全程只点开/滚动，**不发消息**。
 
 ## 现在能干什么
 
@@ -14,15 +14,18 @@
 | `opencli douyin messages <名\|index>` | 读某个会话最近 N 条 | `index,sender,text,kind` |
 | `opencli douyin group-announcements <群>` | 读群公告 | `index,publisher,time,text,truncated` |
 | `opencli douyin group-members <群>` | 读群成员 | `index,name,role,user_id,total,truncated` |
+| `opencli douyin comments <视频ID\|链接>` | 读视频评论（分页翻完） | `index,cid,user,text,likes,replies,time,ip,pinned,author_digged,reply_preview,total,has_more` |
+| `opencli douyin group-send <会话> <文本>` | 发一条纯文本（**write**，默认 dry-run） | `dry_run,sent,group,is_group,editor_found,button_found,button_enabled,editor_empty,chars,will_send,message_id,matched_position,text,elapsed_ms` |
 
-- 4 条全部 `access:read`。唯一副作用：**点开会话会把该会话标为已读**（平台行为，改不掉）。
+- 5 条只读命令全部 `access:read`；`group-send` 是唯一的 `access:write`，不带 `--confirm` 绝不输入、绝不点发送。
+- 只读命令的唯一副作用：**点开会话会把该会话标为已读**（平台行为，改不掉）。
 - 登录态用你 Chrome 里 `www.douyin.com` 的会话，不额外存密码。
 
 ## 30 秒上手
 
 ```powershell
-pwsh scripts\install.ps1        # 把 5 个文件铺进 ~/.opencli/clis/douyin/
-pwsh scripts\verify.ps1         # 自检：--help 列出 4 条、adapter check errors:0
+pwsh scripts\install.ps1        # 把 7 个文件铺进 ~/.opencli/clis/douyin/
+pwsh scripts\verify.ps1         # 自检：--help 列出 6 条、adapter check errors:0
 opencli douyin inbox --unread   # 只看有未读的会话
 ```
 
@@ -45,9 +48,9 @@ node tools\digest.mjs               # 每日未读 + 公告摘要
 
 ## ⚠️ 三个运行前提（照这个顺序怀疑，别先怀疑 bug）
 
-1. **不能并发**：4 条命令共用同一个暖标签（`siteSession:'persistent'`，`site:douyin`）。两条同时跑会互相抢标签、互相打断。**串行跑没问题。**（`verify.ps1` 已按串行跑，并用 `~/.opencli/dy-im.lock` 加锁。）
+1. **不能并发**：6 条命令共用同一个暖标签（`siteSession:'persistent'`，`site:douyin`）。两条同时跑会互相抢标签、互相打断。**串行跑没问题。**（`verify.ps1` 已按串行跑，并用 `~/.opencli/dy-im.lock` 加锁。）
 2. **冷启动慢是正常的**：第一次 / 标签被关 / 重启后，要付一次 `/chat` 冷导航，实测 **7~40s**，那一次必然超过 20s 目标。
-3. **后台标签被 Chrome 节流**：窗口被遮挡时单趟 `evaluate` 能到 26~70s，4 条命令会全部 `exit 75`。处置：先 `opencli douyin inbox --window foreground` 跑一次，把自动化窗口拉到前台，之后恢复正常。
+3. **后台标签被 Chrome 节流**：窗口被遮挡时单趟 `evaluate` 能到 26~70s，6 条命令会全部 `exit 75`。处置：先 `opencli douyin inbox --window foreground` 跑一次，把自动化窗口拉到前台，之后恢复正常。
 
 ## 命令速查
 
@@ -57,6 +60,8 @@ node tools\digest.mjs               # 每日未读 + 公告摘要
 | 读消息 | `opencli douyin messages <关键词\|index> [--limit N]` | `--limit` 默认 **20**，1~200 | `index,sender,text,kind` |
 | 群公告 | `opencli douyin group-announcements <关键词\|index> [--limit N]` | `--limit` 默认 **20**，1~200 | `index,publisher,time,text,truncated` |
 | 群成员 | `opencli douyin group-members <关键词\|index> [--limit N]` | `--limit` 默认 **50**，1~500 | `index,name,role,user_id,total,truncated` |
+| 视频评论 | `opencli douyin comments <视频ID\|链接\|短链> [--limit N] [--all] [--with-replies]` | `--limit` 默认 **50**，1~500；`--all` 翻到 `has_more=0` | `index,cid,user,text,likes,replies,time,ip,pinned,author_digged,reply_preview,total,has_more` |
+| 群发消息 | `opencli douyin group-send <关键词\|index> "<文本>" [--confirm] [--replace-draft]` | 文本 1~500 字符；`--confirm` 才真发，默认 dry-run | `dry_run,sent,…`（见「现在能干什么」表） |
 
 公共开关：
 
@@ -71,8 +76,9 @@ node tools\digest.mjs               # 每日未读 + 公告摘要
 
 ```
 opencli-douyin-im/
-├─ src/douyin/   # 适配器源码：im.js（共享 helper）+ 4 条命令各一个文件
-├─ scripts/      # install.ps1 铺进覆盖层、verify.ps1 串行验收、uninstall.ps1 只删这 5 个、sync-back.ps1 把装好的版本拉回仓库
+├─ src/douyin/   # 适配器源码：im.js（共享 helper）+ 6 条命令各一个文件
+├─ scripts/      # install.ps1 铺进覆盖层、verify.ps1 串行验收、uninstall.ps1 只删这 7 个、sync-back.ps1 把装好的版本拉回仓库
+├─ wip/          # 未启用的适配器（comment-reply.js）与未启用原因
 ├─ tools/        # dy.ps1（统一入口）、digest.mjs（每日摘要）等，不参与安装
 ├─ docs/         # 用户手册、技术底稿、调研与评审原稿
 ├─ package.json  # npm scripts：install / uninstall / verify
@@ -80,12 +86,12 @@ opencli-douyin-im/
 └─ CHANGELOG.md
 ```
 
-`src/douyin/` 里的 5 个文件由 `install.ps1` 复制到 `~/.opencli/clis/douyin/`，其它本地覆盖（`hotlist.js` 等）不会被碰；`tools/` 是给人用的，不进覆盖层。
+`src/douyin/` 里的 7 个文件由 `install.ps1` 复制到 `~/.opencli/clis/douyin/`，其它本地覆盖（`hotlist.js` 等）不会被碰；`tools/` 是给人用的，不进覆盖层。`wip/` 里的文件**不参与安装**。
 
 ## 已知局限
 
 1. **冷启动 7~40s**：无暖标签时那一次必然超 20s，不是优化遗漏。`tools\dy.ps1` 会自动重试 1 次兜住；裸 `opencli douyin` 没有兜底。
-2. **标签被遮挡就崩**：Chrome 会节流后台标签，4 条命令可能全部 `exit 75`；`--window foreground` 跑一次可拉回。
+2. **标签被遮挡就崩**：Chrome 会节流后台标签，6 条命令可能全部 `exit 75`；`--window foreground` 跑一次可拉回。
 3. **`--limit` 可能拿不满**：消息窗口约 15 行、最多滚 5 轮，`--limit 200` 常只回 11~40 条；返回实际条数（`slice(-limit)`），不报错也**不伪造**。
 4. **群成员只拿预算内滚到的**：`--limit 50` 能拿满；500 人群 `--limit 500` 实测 12 趟只到 ~109 人，带 `truncated=true` 返回已拿到的行（设计内降级）。
 5. **去重键是降级链**：fiber `userId` → `secUid` → `name+role`。只有三层都取不到、且同群同名同身份，才会把两个人合并成一条（实测采样窗口内未出现）。
@@ -96,20 +102,21 @@ opencli-douyin-im/
 10. **冷标签下群命令会失败**：`--site-session ephemeral` 实测出现面板 10s+ 不布局 → 群命令请用默认的 persistent 暖标签。
 11. **「是群但面板没渲染」只重试一次**：两次都撞上仍 `exit 66`（诚实失败，不硬拖到 60s 强杀）。看到 66 时先看 hint 里有没有「已重试 N 次」。
 12. **`convention-audit` 看不到用户层**：它只读包内 `cli-manifest.json`，命令数不会因为本覆盖层变多，这是设计如此。
+13. **评论回复未启用**：`comment-reply` 已移入 `wip/`，不进安装/卸载清单；用户决定评论只读，且提交路径从未真发验证（技术底稿见 [wip/README.md](wip/README.md)）。
 
 ## 回滚 / 卸载
 
-改动全在覆盖层 `~/.opencli/clis/douyin/`，npm 包没动。新增的 5 个文件：`im.js`（共享 helper，本身不是命令）+ `inbox.js` + `messages.js` + `group-announcements.js` + `group-members.js`。
+改动全在覆盖层 `~/.opencli/clis/douyin/`，npm 包没动。新增的 7 个文件：`im.js`（共享 helper，本身不是命令）+ `inbox.js` + `messages.js` + `group-announcements.js` + `group-members.js` + `comments.js` + `group-send.js`。
 
-**更省事**：`pwsh scripts\uninstall.ps1 -DryRun` 先看要删什么，确认后去掉 `-DryRun`。它只删这 5 个文件，**默认保留被你手改过的副本**（`-Force` 才覆盖）。
+**更省事**：`pwsh scripts\uninstall.ps1 -DryRun` 先看要删什么，确认后去掉 `-DryRun`。它只删这 7 个文件，**默认保留被你手改过的副本**（`-Force` 才删）。
 
-**或者手动只删这 5 个文件**（保留同目录下其它本地覆盖，比如 `hotlist.js`）：
+**或者手动只删这 7 个文件**（保留同目录下其它本地覆盖，比如 `hotlist.js`）：
 
 ```powershell
-Remove-Item "$env:USERPROFILE\.opencli\clis\douyin\im.js","$env:USERPROFILE\.opencli\clis\douyin\inbox.js","$env:USERPROFILE\.opencli\clis\douyin\messages.js","$env:USERPROFILE\.opencli\clis\douyin\group-announcements.js","$env:USERPROFILE\.opencli\clis\douyin\group-members.js"
+Remove-Item "$env:USERPROFILE\.opencli\clis\douyin\im.js","$env:USERPROFILE\.opencli\clis\douyin\inbox.js","$env:USERPROFILE\.opencli\clis\douyin\messages.js","$env:USERPROFILE\.opencli\clis\douyin\group-announcements.js","$env:USERPROFILE\.opencli\clis\douyin\group-members.js","$env:USERPROFILE\.opencli\clis\douyin\comments.js","$env:USERPROFILE\.opencli\clis\douyin\group-send.js"
 ```
 
-验证：`opencli douyin --help` 不再列出这 4 条。
+验证：`opencli douyin --help` 不再列出这 6 条。
 
 > ⚠️ **别用 `opencli adapter reset douyin` 收尾**。它删的是**整个** `~/.opencli/clis/douyin/` 目录，会连带删掉你原有的本地覆盖（`hotlist.js` 等）。`adapter reset --all` 删所有站点覆盖，更危险。
 

@@ -1,6 +1,6 @@
 ﻿# verify.ps1 - "is the Douyin IM read-only capability still working?" acceptance run.
 #
-# Runs the four read-only commands SERIALLY (they share one warm `douyin` browser
+# Runs the shipped read-only commands SERIALLY (they share one warm `douyin` browser
 # tab; running them concurrently steals the tab from each other and produces
 # bogus failures), then the static adapter check. Prints PASS/FAIL/SKIP, the
 # elapsed time and the key fields per step, then a summary table.
@@ -75,7 +75,7 @@ try {
     Write-Host "opencli     : $opencli"
     Write-Host "group       : $Group"
     Write-Host "timeout     : ${TimeoutSec}s  ($($script:DyImTimeoutEnvVar)=$TimeoutSec)"
-    Write-Host 'order       : serial (the four commands share one warm browser tab)'
+    Write-Host 'order       : serial (the shipped commands share one warm browser tab)'
     Write-Host "repo src    : $(Get-DyImSrcDir)"
 
     # Informational preflight: what is actually installed right now.

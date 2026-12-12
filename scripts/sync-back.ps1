@@ -3,7 +3,7 @@
 # Use this after you edited the adapters where they actually run
 # (%USERPROFILE%\.opencli\clis\douyin) and want the repo to keep those edits.
 # Prints a per-file diff summary (bytes / lines, before -> after) and only
-# rewrites the five files this repo owns.
+# rewrites the seven files this repo owns.
 #
 # Usage:
 #   pwsh -NoProfile -File scripts\sync-back.ps1 -DryRun
