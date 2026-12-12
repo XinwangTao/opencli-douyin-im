@@ -2214,7 +2214,7 @@ export function buildAwemeProbeEvaluate(awemeId, timeoutMs = 15000) {
 }
 
 // ── Comment reply (write) ────────────────────────────────────────────────────
-// Measured on douyin.com/note/7717139893512926629 (2026-12). The comment box is a
+// Measured on a real douyin.com note page (2026-12). The comment box is a
 // Draft.js contenteditable — NOT the Slate editor group-send writes to — and the
 // two accept text completely differently:
 //   1. document.execCommand('insertText') does reach Draft's model, but on this

@@ -128,7 +128,7 @@ cli({
     name: 'comment-reply',
     access: 'write',
     description: '回复抖音评论区里的某一条评论（默认 dry-run：只定位和校验，不输入、不点提交；加 --confirm true 才真发）',
-    example: 'opencli douyin comment-reply 7717139893512926629 7716xxxxxxxx 谢谢分享 --confirm true',
+    example: 'opencli douyin comment-reply 7000000000000000001 7000000000000000002 谢谢分享 --confirm true',
     domain: 'www.douyin.com',
     strategy: Strategy.COOKIE,
     navigateBefore: false,

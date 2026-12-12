@@ -29,21 +29,21 @@
 opencli douyin inbox                          # 看全部会话
 opencli douyin inbox --unread                 # 只看有未读的（一个都没有 → exit 66）
 opencli douyin inbox --limit 100 -f json      # 尽量翻到底，脚本消费
-opencli douyin messages "Pcb挂件" --limit 30   # 读某个群最近 30 条
-opencli douyin messages "Pcb" -f json         # 子串匹配 + json
+opencli douyin messages "示例群" --limit 30   # 读某个群最近 30 条
+opencli douyin messages "示例" -f json         # 子串匹配 + json
 opencli douyin messages 2 --limit 10          # 用 inbox 里的 index 定位（纯数字才当 index）
-opencli douyin group-announcements "Pcb挂件"   # 群公告
-opencli douyin group-members "Pcb挂件" --limit 20   # 群里前 20 个成员
-opencli douyin comments 7717139893512926629 --limit 2 -f table   # 读某条视频的评论（只读）
-opencli douyin comments 7717139893512926629 --stop-at-cid 7000000000000000001   # 早停：只要比这条 cid 新的（与 --all 互斥，同给 exit 2）
-opencli douyin group-send "Pcb挂件" "今晚 8 点开会"             # dry-run：只检查输入框和发送键，不输入、不发
+opencli douyin group-announcements "示例群"   # 群公告
+opencli douyin group-members "示例群" --limit 20   # 群里前 20 个成员
+opencli douyin comments 7000000000000000001 --limit 2 -f table   # 读某条视频的评论（只读）
+opencli douyin comments 7000000000000000001 --stop-at-cid 7000000000000000002   # 早停：只要比这条 cid 新的（与 --all 互斥，同给 exit 2）
+opencli douyin group-send "示例群" "今晚 8 点开会"             # dry-run：只检查输入框和发送键，不输入、不发
 ```
 
 ## 3. 列语义（看到这个值代表什么）
 
 | 列 | 含义 |
 |---|---|
-| `unread` | 会话名角标里的数字（`Pcb挂件（2）` → 2）；`0` = 没有角标，不是「读过了」的官方证明。 |
+| `unread` | 会话名角标里的数字（`示例群（2）` → 2）；`0` = 没有角标，不是「读过了」的官方证明。 |
 | `type` | DOM 判定：挂 `commonConversationIcon*` = `group`，挂 `commonIMAvatar*` = `direct`，两者都无 = `unknown`（不靠预览文字猜）。 |
 | `kind` | `text` = 有文字；`non-text` = 图片/表情/卡片，此时 `text` 为空（不伪造内容）。 |
 | `role` | 群内身份，取自页面真实标签：`群主` / `管理员` / `成员`；取不到留空（不猜）。 |
@@ -128,7 +128,7 @@ Remove-Item "$env:USERPROFILE\.opencli\clis\douyin\im.js","$env:USERPROFILE\.ope
 
 ## 9. 摘要（`node tools\digest.mjs`）
 
-四段：`未读` / `群公告` / **`新评论`** / `健康`。参数：`--no-comments` 关段；`--comment-videos N` 最近 N 个作品（默认 3，1~10）；**`--comment-videos all`**（别名 `--all-comments`）覆盖全部作品；`--comment-limit M` 每作品 M 条（默认 20，1~50）；按 `cid` 去重，只报上次以来新增（状态文件 `tools\.digest-state.json`）；跳过 `comment_count=0` 的作品；整体 180s 预算，超时即停并在健康段说明。
+四段：`未读` / `群公告` / **`新评论`** / `健康`。参数：`--no-comments` 关段；`--comment-videos N` 最近 N 个作品（默认 3，1~10）；**`--comment-videos all`**（别名 `--all-comments`）覆盖全部作品；`--comment-limit M` 每作品 M 条（默认 20，1~50）；按 `cid` 去重，只报上次以来新增（状态文件 `tools\.digest-state.json`）；`--comment-videos all` 会**同时巡检零评论作品**（实测 19 个作品共 43s），默认的 `--comment-videos N` 模式仍跳过 `comment_count=0` 的；整体 180s 预算，超时即停并在健康段说明。
 
 **全量覆盖怎么跑得动**：有 state 的走 `--stop-at-cid` 早停（通常一次请求），没 state 的只抓 5 条建基线，增量优先；单作品上限 **30s**（压到 15s 会误杀）。健康段每作品标 `早停@cid前8位` / `全量` / `建基线`，汇总「查了 N 个作品（M 增量 / K 建基线 / J 超时跳过）」。实测 **135s → 33s**，覆盖 **3 → 9** 个作品。
 

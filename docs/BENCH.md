@@ -24,8 +24,8 @@ node tools/bench.mjs diff --runs 1           # 对比也只用 1 轮（更快、
 | `--runs N` | 每条跑几轮（1~20），min/median/max 取自这些有效样本 | 2 |
 | `--out <path>` | `run` 写 JSON 的位置 | `tools/bench-baseline.json` |
 | `--baseline <path>` | `show` / `diff` 读的基线 | 同上 |
-| `--group G` | 群名 / 关键词，填进 `messages`、`group-announcements`、`group-members` | `Pcb` |
-| `--aweme A` | 评论用例的作品 ID | `7717139893512926629`（评论最多的作品） |
+| `--group G` | 群名 / 关键词，填进 `messages`、`group-announcements`、`group-members`。**必须显式传**，占位默认值 `示例群` 不指向任何真实会话 | `示例群` |
+| `--aweme A` | 评论用例的作品 ID。**必须显式传**，占位默认值不指向任何真实作品 | `7000000000000000001` |
 | `--timeout S` | 单条超时秒数（5~300）；超时记 `timeout` 后跑下一条 | 40 |
 | `--no-warm` | 跳过开跑前的暖标签 | 不跳过 |
 | `--skip-comments` | 跳过 3 条 comments 用例（limit 10 / limit 50 / stop-at-cid），只测剩下 6 条 | 不跳过 |
@@ -69,9 +69,9 @@ comments (limit 20, stop-at-cid)        opencli douyin comments <aweme> --limit 
 |---|---|---|---|---|
 | inbox | 2916 | 2989 | 3001 | bench-baseline.json |
 | inbox --unread | 4989 | 4993 | 5017 | bench-baseline.json |
-| messages (Pcb) | 7712 | 8267 | 9045 | bench-baseline.json |
-| group-announcements (Pcb) | 995 | 1948 | 2035 | bench-baseline.json |
-| group-members (Pcb, limit 5) | 2008 | 3000 | 3001 | bench-baseline.json |
+| messages (示例群) | 7712 | 8267 | 9045 | bench-baseline.json |
+| group-announcements (示例群) | 995 | 1948 | 2035 | bench-baseline.json |
+| group-members (示例群, limit 5) | 2008 | 3000 | 3001 | bench-baseline.json |
 | videos (limit 5) | 5428 | 5706 | 6680 | bench-baseline.json |
 | comments (limit 10) | 1102 | 1793 | — | 另一次带 comments 的跑 |
 

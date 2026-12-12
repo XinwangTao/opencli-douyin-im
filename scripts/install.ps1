@@ -1,4 +1,4 @@
-﻿# install.ps1 - copy the repo's Douyin IM adapters into the opencli user CLI dir.
+# install.ps1 - copy the repo's Douyin IM adapters into the opencli user CLI dir.
 #
 # Copies ONLY the seven files this repo owns (im.js / inbox.js / messages.js /
 # group-announcements.js / group-members.js / comments.js / group-send.js). Every
@@ -161,8 +161,7 @@ try {
 
 Write-DyImBanner 'next'
 Write-Host '  Desk-check the live commands (serial, takes a while the first time):'
-Write-Host '    pwsh -NoProfile -File scripts\verify.ps1'
-Write-Host '    pwsh -NoProfile -File scripts\verify.ps1 -Group "Pcb" -TimeoutSec 110'
+Write-Host '    pwsh -NoProfile -File scripts\verify.ps1 -Group "<你的群名>" [-AwemeId <视频ID>]'
 Write-Host '  First run cold? Warm the shared tab once with a foreground window:'
 Write-Host '    opencli douyin inbox --window foreground'
 

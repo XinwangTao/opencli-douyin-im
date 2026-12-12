@@ -26,8 +26,14 @@
  * 用法:
  *   node tools\archive.mjs sync  [--videos N|all] [--limit M]
  *   node tools\archive.mjs query [--days N] [--text 关键词] [--user 昵称]
- *                                [--video <aweme_id>] [--limit N] [--json]
+ *                                [--video <aweme_id>] [--limit N]
+ *                                [--export csv|json|md] [--out 路径] [--json]
  *   node tools\archive.mjs stats
+ *
+ * 导出（query 专用）:
+ *   --export csv  RFC4180 + UTF-8 BOM，直接丢 Excel 打开不乱码
+ *   --export json 等价 --json；--export md 是简单 Markdown 表格
+ *   --out 路径    结果写文件；不给就打 stdout
  *
  * 退出码: 0 成功 / 1 读取失败 / 2 参数错
  */
@@ -48,12 +54,22 @@ const DEFAULT_QUERY_LIMIT = 50;    // query 默认输出多少条
 const DEFAULT_BROWSER_TIMEOUT_SEC = 30;   // 每条 opencli 命令的浏览器预算
 const SPAWN_SLACK_SEC = 30;       // spawnSync 比 opencli 自身超时多等这么久再强杀
 
+// query 的导出格式。csv 是给 Excel 用的，列顺序固定，改这里等于改对外契约。
+const QUERY_FIELDS = [
+    'cid', 'aweme_id', 'video_title', 'user', 'text', 'time',
+    'likes', 'replies', 'ip', 'pinned', 'author_digged', 'archived_at',
+];
+const EXPORT_FORMATS = ['csv', 'json', 'md'];
+const CSV_BOM = '\uFEFF';          // 少了它 Excel 按本地 ANSI 解码，中文全乱
+const CSV_EOL = '\r\n';            // RFC4180 要求 CRLF
+
 const USAGE = `tools\\archive.mjs — 抖音评论本地存档 + 检索（只读）
 
 用法:
   node tools\\archive.mjs sync  [--videos N|all] [--limit M]
   node tools\\archive.mjs query [--days N] [--text 关键词] [--user 昵称]
-                                [--video <aweme_id>] [--limit N] [--json]
+                                [--video <aweme_id>] [--limit N]
+                                [--export csv|json|md] [--out 路径] [--json]
   node tools\\archive.mjs stats
 
 子命令:
@@ -70,7 +86,11 @@ const USAGE = `tools\\archive.mjs — 抖音评论本地存档 + 检索（只读
   --text 关键词    query：正文子串匹配（不区分大小写）
   --user 昵称      query：昵称子串匹配（不区分大小写）
   --video ID       query：按 aweme_id 精确匹配
-  --json           query：输出原始 JSON 数组（不是表格）
+  --export FMT     query：导出格式 csv / json / md
+                   csv = UTF-8 BOM + RFC4180 转义（逗号/引号/换行都安全，Excel 直开不乱码）
+                   json = 等价 --json；md = 简单 Markdown 表格
+  --out 路径       query：结果写入该文件（相对路径按当前目录解析）；不给就打 stdout
+  --json           query：等价 --export json（历史写法）
   -h, --help       本帮助
 
 存档:
@@ -80,10 +100,17 @@ const USAGE = `tools\\archive.mjs — 抖音评论本地存档 + 检索（只读
           ip / pinned / author_digged / archived_at
   * 目录已加入 .gitignore；别和 tools\\digest.mjs 同时跑（共用同一个暖标签）
 
+导出与 Excel:
+  * csv 一律带 UTF-8 BOM（\\uFEFF），否则 Excel 打开中文乱码
+  * 列顺序固定：${QUERY_FIELDS.join(',')}
+  * 只有含 \`,\` \`"\` 或换行的字段才加双引号，内部 \`"\` 写成 \`""\`（RFC4180）
+  * 空结果也会输出表头（Excel 拿到的是空表而不是一句中文提示）
+
 只读: 只调 \`opencli douyin videos\` 与 \`opencli douyin comments\`，
       不发消息、不发评论、不删除、不改任何远端状态。
 
-退出码: 0 成功 / 1 读取失败 / 2 参数错（含 --days 0、--limit 0、未知子命令）`;
+退出码: 0 成功 / 1 读取失败 / 2 参数错（含 --days 0、--limit 0、未知子命令、
+        --export 取值非法、--json 与 --export csv/md 同时给）`;
 
 // --------------------------------------------------------------- arguments ---
 
@@ -138,7 +165,10 @@ function parseSyncArgs(argv) {
 }
 
 function parseQueryArgs(argv) {
-    const opts = { days: null, text: null, user: null, video: null, limit: DEFAULT_QUERY_LIMIT, json: false, help: false };
+    const opts = {
+        days: null, text: null, user: null, video: null, limit: DEFAULT_QUERY_LIMIT,
+        json: false, exportFormat: null, out: null, help: false,
+    };
     for (let i = 0; i < argv.length; i += 1) {
         const raw = String(argv[i]);
         const { key, inline } = splitFlag(raw);
@@ -166,10 +196,30 @@ function parseQueryArgs(argv) {
             opts.limit = parsePositiveInt(taken.value, '--limit');
         } else if (key === '--json' || key === '-json') {
             opts.json = true;
+        } else if (key === '--export' || key === '-export') {
+            const taken = takeValue(argv, i, '--export', inline);
+            i = taken.next;
+            const format = String(taken.value).trim().toLowerCase();
+            if (!EXPORT_FORMATS.includes(format)) {
+                die(`--export 只支持 ${EXPORT_FORMATS.join(' / ')}（收到 ${JSON.stringify(taken.value)}）`);
+            }
+            opts.exportFormat = format;
+        } else if (key === '--out' || key === '-out' || key === '--output' || key === '-output') {
+            const taken = takeValue(argv, i, '--out', inline);
+            i = taken.next;
+            if (!String(taken.value).trim()) die('--out 的路径不能为空');
+            opts.out = taken.value;
         } else {
             die(`未知参数 ${raw}（--help 看用法）`);
         }
     }
+
+    // --json 是历史写法，等价 --export json；两种口径冲突时直接报错，
+    // 不猜用户想要哪一个（否则「要 CSV 却拿到 JSON」这类事故不会有人发现）。
+    if (opts.json && opts.exportFormat && opts.exportFormat !== 'json') {
+        die(`--json 与 --export ${opts.exportFormat} 互斥：要 JSON 去掉 --export，要 ${opts.exportFormat} 去掉 --json`);
+    }
+    if (!opts.exportFormat && opts.json) opts.exportFormat = 'json';
     return opts;
 }
 
@@ -537,6 +587,56 @@ function renderTable(records) {
     return lines.join('\n');
 }
 
+// RFC4180：只有含 `,` `"` 或换行（CR/LF）的字段才加双引号，内部 `"` 翻倍。
+// 不做 trim、不做 oneLine：导出是数据不是展示，正文里的换行必须原样保留。
+function csvField(value) {
+    if (value === null || value === undefined) return '';
+    const text = String(value);
+    return /[",\r\n]/.test(text) ? `"${text.replace(/"/g, '""')}"` : text;
+}
+
+function renderCsv(records) {
+    const lines = [QUERY_FIELDS.map((field) => csvField(field)).join(',')];
+    for (const record of records) {
+        lines.push(QUERY_FIELDS.map((field) => csvField(record[field])).join(','));
+    }
+    // BOM 只在最开头加一次；空结果也输出表头（Excel 拿到空表，而不是一句中文提示）
+    return `${CSV_BOM}${lines.join(CSV_EOL)}${CSV_EOL}`;
+}
+
+const MD_COLUMNS = [
+    { title: 'time', get: (record) => record.time },
+    { title: 'user', get: (record) => record.user },
+    { title: 'likes', get: (record) => record.likes },
+    { title: 'text', get: (record) => record.text },
+    { title: 'video_title', get: (record) => record.video_title },
+    { title: 'cid', get: (record) => record.cid },
+];
+
+// Markdown 表格里 `|` 会断开列，换行会断开行，两者都得先压平成一行
+function mdCell(value) {
+    return oneLine(value).replace(/\|/g, '\\|') || ' ';
+}
+
+function renderMarkdown(records) {
+    const header = `| ${MD_COLUMNS.map((column) => column.title).join(' | ')} |`;
+    const divider = `| ${MD_COLUMNS.map(() => '---').join(' | ')} |`;
+    const rows = records.map((record) => `| ${MD_COLUMNS.map((column) => mdCell(column.get(record))).join(' | ')} |`);
+    return [header, divider, ...rows].join('\n');
+}
+
+// 不给 --out 就打 stdout（字节原样，CSV 的 BOM 不会被吃）；给了就整份写文件。
+function emitResult(text, outPath) {
+    if (!outPath) {
+        process.stdout.write(text);
+        return;
+    }
+    const target = path.resolve(String(outPath));
+    fs.mkdirSync(path.dirname(target), { recursive: true });
+    fs.writeFileSync(target, text, 'utf8');
+    process.stderr.write(`[archive] 已写入 ${target}（${Buffer.byteLength(text, 'utf8')} 字节）\n`);
+}
+
 function cmdQuery(opts) {
     const { records } = loadArchive();
     const cutoff = opts.days ? Date.now() - opts.days * 24 * 60 * 60 * 1000 : null;
@@ -571,12 +671,17 @@ function cmdQuery(opts) {
     matched.sort((a, b) => sortKeyOf(b) - sortKeyOf(a) || String(b.cid).localeCompare(String(a.cid)));
     const limited = matched.slice(0, opts.limit);
 
-    if (opts.json) {
-        process.stdout.write(`${JSON.stringify(limited, null, 2)}\n`);
+    const format = opts.exportFormat || 'table';
+    if (format === 'json') {
+        emitResult(`${JSON.stringify(limited, null, 2)}\n`, opts.out);
+    } else if (format === 'csv') {
+        emitResult(renderCsv(limited), opts.out);
+    } else if (format === 'md') {
+        emitResult(`${renderMarkdown(limited)}\n`, opts.out);
     } else if (!limited.length) {
-        process.stdout.write(`没有匹配的评论（存档 ${unique.size} 条）\n`);
+        emitResult(`没有匹配的评论（存档 ${unique.size} 条）\n`, opts.out);
     } else {
-        process.stdout.write(`${renderTable(limited)}\n`);
+        emitResult(`${renderTable(limited)}\n`, opts.out);
         const more = matched.length - limited.length;
         const parts = [`命中 ${matched.length} 条`, `显示 ${limited.length} 条`];
         if (more > 0) parts.push(`还有 ${more} 条（调大 --limit 看更多）`);

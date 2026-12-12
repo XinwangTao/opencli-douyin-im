@@ -22,6 +22,13 @@
  *   - 某个作品在状态里没有任何条目（首次见到，或上次抓取失败）→ 该作品的评论一律
  *     不报「新增」，只记为基线；健康段写「N 个作品首次见到（无基线）」。没有基线时
  *     把旧评论说成「新评论」是假新闻，宁可少报。
+ *   - 状态条目带 `baselined`，只有 `baselined: true` 才谈得上「新增」：key 在但
+ *     `seen_cids` 为空且没有 `empty_checked_at` = **基线丢失**，只重建基线、不重报
+ *     （上一轮记下的边界 bug）。`baselined: true` + `seen_cids: []` + `empty_checked_at`
+ *     = **已知零评论**：它后来出现的评论就是第一批评论，全部算新增。
+ *   - 零评论作品（comment_count=0）在 `--comment-videos all` 下不再直接跳过：增量
+ *     查询之后按 --limit 5 巡检首页，发现评论即报新增；
+ *     健康段单独一行给出巡检成本（查了几个、几个有新增、预算不够跳过几个）。
  *   - 「没有新评论」是断言，只有在评论确实读成功时才能说：一个 comments 请求都没成功
  *     （或全部失败、或预算耗尽一个都没查）→ 该段标题写「## 新评论（读取失败）」，正文
  *     写「无法判断是否有新评论」，绝不写「0」或「自上次运行以来没有新评论」。
@@ -77,12 +84,19 @@ const FIRST_RUN_PREVIEW = 5;    // rows listed when there is no baseline yet
 // page for a video we have never seen would report nothing as new anyway, so the
 // extra requests buy nothing.
 const BASELINE_COMMENT_LIMIT = 5;
-// Per-video hard cap in `--comment-videos all`. One `comments` call measured 8–29s
-// (the cost is the adapter's domain guard + signing-hook wait, not the page count), so
-// without a cap a single slow video could eat the whole 180s budget and starve the
-// remaining ones; at 20s the cap itself was what dropped videos that would have
-// finished. The cap is an upper bound only — the remaining budget still shrinks it.
-// Exceeding it skips that video and says so in 健康 — never silently.
+// 零评论作品巡检：comment_count 是上一次 `videos` 调用的缓存值，可能滞后，所以
+// 「0 评论」不能当成「不用查」。每条只抓首页这么多条——只要回来一条评论，就说明
+// 自上次检查以来来了第一批评论。实测（2026-12-12 暖标签串行）9 个零评论作品
+// 1.2~7.1s/条，合计 26.2s；19 个作品全量约 56s，仍在 180s 预算内，故用「全查」
+// 方案而不是轮换（轮换才需要状态里记游标）。
+const ZERO_COMMENT_PATROL_LIMIT = 5;
+// 巡检单条上限：比全量模式的 30s 更小，免得一个慢作品吃掉整个巡检阶段。
+const ZERO_COMMENT_CAP_SEC = 20;
+// 启动一次巡检至少还要这么多预算，否则整段跳过（健康段说明），不半途而废。
+const PATROL_MIN_BUDGET_MS = 15_000;
+// Per-video hard cap in `--comment-videos all`. 早停命中时一次 `comments` 调用实测
+// 1.0~1.4s；零评论作品要翻到空页，实测 1.2~7.1s。上限只是兜底，剩余预算仍会收窄它。
+// 超过就跳过该作品并写进健康段——绝不静默。
 const COMMENT_VIDEO_CAP_SEC = 30;
 
 const USAGE = `tools\\digest.mjs — 抖音 IM 每日摘要（只读）
@@ -99,7 +113,8 @@ const USAGE = `tools\\digest.mjs — 抖音 IM 每日摘要（只读）
   --with-comments     开启「新评论」段（默认就是开的）
   --no-comments       关闭「新评论」段：不输出该段，也不产生任何 comments 请求
   --comment-videos N  只查最近 N 个作品（默认 ${DEFAULT_COMMENT_VIDEOS}，范围 1~${MAX_COMMENT_VIDEOS}）；
-                      给 all 则覆盖**全部作品**（每个作品用 --stop-at-cid 早停，通常一次请求）
+                      给 all 则覆盖**全部作品**（每个作品用 --stop-at-cid 早停，通常一次请求；
+                      零评论作品在增量查询之后按 --limit ${ZERO_COMMENT_PATROL_LIMIT} 巡检，发现首条评论即报新增）
   --all-comments      同 --comment-videos all（覆盖全部作品）
   --comment-limit M   每个作品取多少条评论（默认 ${DEFAULT_COMMENT_LIMIT}，范围 1~${MAX_COMMENT_LIMIT}）
   -h, --help          本帮助
@@ -118,18 +133,27 @@ const USAGE = `tools\\digest.mjs — 抖音 IM 每日摘要（只读）
         同时建立基线；状态文件写入是原子的（临时文件 + rename）
       - 某个作品没有基线（首次见到，或上次抓取失败）→ 它的评论不算新增，只记为基线，
         健康段会写「N 个作品首次见到（无基线）」
+      - 只有 baselined: true 才算「有基线」；key 在但 seen_cids 为空且不是「已知零评论」
+        = 基线丢失 → 只重建基线、不把旧评论重报为新增（健康段会写出来）
+      - 「已知零评论」（baselined: true + seen_cids: [] + empty_checked_at）后来出现的
+        评论全部算新增：第一条评论就是新闻
       - 评论一个都没读成功（全部失败，或预算耗尽一个都没查）→ 标题报「## 新评论（读取失败）」，
         不报「0」也不报「没有新评论」：没读到 ≠ 没有。此时不写状态文件（不建基线）
       - 部分成功、部分失败 → 正常报读到的，并在标题下先声明「N 个作品读取失败…实际新增可能更多」
-  * comment_count 为 0 的作品直接跳过，不发 comments 请求；单个作品失败只记进健康段，
-    不影响整份摘要（退出码仍为 0）
+  * comment_count 为 0 的作品：默认模式直接跳过，不发 comments 请求；--comment-videos all
+    下不再跳过——增量查询之后统一巡检（--limit ${ZERO_COMMENT_PATROL_LIMIT}），第一次发现
+    评论时全部报为新增（之前没有基线），并单独记一条「已知零评论」；单个作品失败只记进
+    健康段，不影响整份摘要（退出码仍为 0）
   * 整体时间预算 ${DIGEST_BUDGET_SEC}s：超预算就停止后续作品，并在健康段写「预算耗尽，只查了 N 个」
   * --comment-videos all（覆盖全部作品）时的取舍：
       - 有状态的作品优先查（--stop-at-cid 早停，通常一次请求就完事），没状态的排后面建基线
-      - 每个作品单次上限 ${COMMENT_VIDEO_CAP_SEC}s，超时跳过并记进健康段
+      - 零评论作品巡检排在增量查询之后（核心功能优先）；剩余预算不足 ${PATROL_MIN_BUDGET_MS / 1000}s
+        时整段跳过并在健康段说明，不半途而废
+      - 每个作品单次上限 ${COMMENT_VIDEO_CAP_SEC}s（巡检 ${ZERO_COMMENT_CAP_SEC}s），超时跳过并记进健康段
       - 没有基线的作品只抓 ${BASELINE_COMMENT_LIMIT} 条建基线，不全量翻
-      - 健康段每个作品一行，标「早停@cid前8位 / 全量 / 建基线」，汇总行给出
-        「查了 N 个作品（M 个增量 / K 个建基线 / J 个超时跳过）」
+      - 健康段每个作品一行，标「早停@cid前8位 / 全量 / 建基线 / 巡检」，汇总行给出
+        「查了 N 个作品（M 个增量 / K 个建基线 / J 个超时跳过）」，
+        另有一行「零评论作品巡检：查了 N 个，发现 M 个有新评论」
   * 同一把目录锁 %USERPROFILE%\\.opencli\\dy-im.lock：最多等 ${LOCK_TIMEOUT_SEC}s，
     锁存在超过 ${LOCK_STALE_SEC / 60} 分钟视为 stale 强删
   * 纯只读：不发送、不回复、不评论、不改任何东西
@@ -425,7 +449,10 @@ function isTimeoutFailure(result) {
 
 // ------------------------------------------------------------------- state ---
 // Only used to answer one question: "which comments did I already see?".
-// Shape: { seen_comments: { <aweme_id>: { max_cid_by_time, seen_cids: [] } }, last_run }
+// Shape: { seen_comments: { <aweme_id>: { max_cid_by_time, seen_cids: [],
+//                                      baselined: bool, empty_checked_at: '' } }, last_run }
+//   baselined        读成功过一次、基线可信（seen_cids 可以为空 = 已知零评论）
+//   empty_checked_at 最近一次成功读取时确实零评论（baselined=true 且 seen_cids=[]）
 // A missing/corrupt file is NOT fatal: the digest then behaves like a first run
 // (reports a baseline, claims nothing is "new"), which can never invent new comments.
 
@@ -481,6 +508,10 @@ function loadDigestState(file) {
         clean[String(id)] = {
             max_cid_by_time: entry.max_cid_by_time ? String(entry.max_cid_by_time) : '',
             seen_cids: [...new Set(cids)].slice(0, SEEN_CIDS_CAP),
+            // 旧格式没有这个字段：有 cids 的历史条目当然算有基线；空 cids 的旧条目
+            // 是「基线丢失」，不能因为 key 存在就把评论重报成新增。
+            baselined: typeof entry.baselined === 'boolean' ? entry.baselined : cids.length > 0,
+            empty_checked_at: entry.empty_checked_at ? String(entry.empty_checked_at) : '',
         };
     }
     return { state: { seen_comments: clean, last_run: parsed.last_run || null }, firstRun: false, note: '' };
@@ -549,6 +580,7 @@ function collectNewComments({ opts, run, health, deadlineMs, digestState, firstR
         failures: 0,
         cidless: 0,
         baselinedVideos: 0,
+        baselineLostVideos: 0,  // key 在但基线丢了 → 只重建基线，不重报
         beyondWindowTotal: 0,
         stateWritten: false,
         stateNote: '',
@@ -560,6 +592,15 @@ function collectNewComments({ opts, run, health, deadlineMs, digestState, firstR
         baselineRuns: 0,        // 没 state → 只抓 BASELINE_COMMENT_LIMIT 条建基线
         timedOutVideos: 0,      // 单次上限内没跑完，已跳过
         stoppedEarlyVideos: 0,  // 早停真的命中了（拿到的确实是增量）
+        // 零评论作品巡检的独立账本（健康段单独一行）。
+        patrol: {
+            candidates: 0,      // 列表里 comment_count<=0 的作品数
+            queried: 0,         // 实际发了 comments 请求的
+            newVideos: 0,       // 其中有新评论的作品数
+            failures: 0,        // 读取失败（已计入 stats.failures）
+            timedOut: 0,        // 超时跳过
+            skippedBudget: false,
+        },
     };
 
     // 每条健康记录都能带一句「这次是怎么查的」，所以统一在调用后补。
@@ -575,8 +616,10 @@ function collectNewComments({ opts, run, health, deadlineMs, digestState, firstR
         return { ...stats, firstRun, fatal: errorNote(videosRun) || `exit ${videosRun.code}` };
     }
 
-    let videos = allMode ? videosRun.rows : videosRun.rows.slice(0, opts.commentVideos);
-    stats.videosListed = videos.length;
+    // 作品列表保持「新→旧」原顺序；全量模式下只有查询顺序会重排（增量优先）。
+    const listedVideos = allMode ? videosRun.rows : videosRun.rows.slice(0, opts.commentVideos);
+    stats.videosListed = listedVideos.length;
+    let videos = listedVideos;
 
     // 增量优先：有 state 的作品一次请求就能早停（3~5s），没 state 的要建基线（更慢）。
     // 预算不够时先保证「有新增」的那部分查完 —— 这正是全量覆盖能放心的前提。
@@ -590,6 +633,16 @@ function collectNewComments({ opts, run, health, deadlineMs, digestState, firstR
         videos = [...videos].sort((a, b) => Number(hasStop(b)) - Number(hasStop(a)));
     }
 
+    // 零评论作品：全量模式下不再直接跳过，而是放到增量查询之后巡检（下面的 patrol 段）。
+    // 默认模式（--comment-videos N）保持老语义：跳过 + 只计数。
+    const zeroCommentVideos = allMode
+        ? listedVideos.filter((video) => {
+            const count = Number(video?.comment_count ?? 0);
+            return !Number.isFinite(count) || count <= 0;
+        })
+        : [];
+    stats.patrol.candidates = zeroCommentVideos.length;
+
     const nextSeen = { ...digestState.seen_comments };
     const collected = [];   // every unseen row, across videos
     const baseline = [];    // every row this run saw, for the first-run preview
@@ -598,10 +651,11 @@ function collectNewComments({ opts, run, health, deadlineMs, digestState, firstR
         const awemeId = String(video?.aweme_id ?? '').trim();
         if (!awemeId) continue;
 
-        // comment_count is a free shortcut: a 0-comment video costs no request.
+        // comment_count 是免费的捷径，但它是上一次 `videos` 的缓存值：全量模式下
+        // 0 评论的作品不再跳过，而是交给后面的巡检段（--limit 5 抓首页）。
         const commentCount = Number(video?.comment_count ?? 0);
         if (!Number.isFinite(commentCount) || commentCount <= 0) {
-            stats.skippedZero += 1;
+            if (!allMode) stats.skippedZero += 1;
             continue;
         }
 
@@ -613,12 +667,20 @@ function collectNewComments({ opts, run, health, deadlineMs, digestState, firstR
 
         const prev = digestState.seen_comments[awemeId];
         const seenSet = new Set((prev && prev.seen_cids ? prev.seen_cids : []).map(String));
-        // No entry for this video = no baseline for it, which happens on the first run
-        // and whenever a previous run's fetch for this video failed. Report nothing as
-        // "new" there (old comments are not news) and let this read become the baseline;
-        // the health section says so instead of silently swallowing it.
-        const hasBaseline = Boolean(prev);
-        if (!hasBaseline) stats.baselinedVideos += 1;
+        // 只有 baselined: true 才谈得上「比上次新的评论」。下面三种情况都只重建基线、
+        // 不报新增：
+        //   - 从没见过这个作品（首次见到，或上次抓取失败）——旧评论不是新闻；
+        //   - key 在但基线丢了（seen_cids 为空且不是「已知零评论」）——把它整批重报
+        //     成新增是假新闻，这正是上一轮记下的边界 bug；
+        //   - 首次运行（无状态文件）——整份摘要只报「无基线」。
+        // 唯一的例外是「已知零评论」（baselined=true + seen_cids=[]）：那时回来的每一条
+        // 都是它真正意义上的第一条评论，必须报出来。
+        const hasBaseline = Boolean(prev) && prev.baselined === true;
+        if (!prev) {
+            stats.baselinedVideos += 1;
+        } else if (!hasBaseline) {
+            stats.baselineLostVideos += 1;
+        }
 
         // 早停边界：上次读到的最新一条（按 time）。有它就只读「比它新的」，没有就只能建基线。
         const stopCid = hasBaseline ? String(prev.max_cid_by_time || '') : '';
@@ -709,6 +771,102 @@ function collectNewComments({ opts, run, health, deadlineMs, digestState, firstR
         nextSeen[awemeId] = {
             max_cid_by_time: latest,
             seen_cids: mergeSeenCids(prev ? prev.seen_cids : [], freshByTime),
+            // 这次读成功 = 有可信基线。没有评论（且不是早停）就是「已知零评论」，
+            // 记下时间；下次它来评论时才有依据把第一批评论报成新增。
+            baselined: true,
+            empty_checked_at: !stopCid && rows.length === 0 ? isoLocal(new Date()) : '',
+        };
+    }
+
+    // ------------------------------------------------------------------ patrol ---
+    // 零评论作品巡检：排在增量/建基线之后（核心功能优先），每条只抓首页 5 条。
+    // 判断规则：
+    //   - 已知零评论（baselined=true, seen_cids=[]）→ 回来的每一条都是新增；
+    //   - 从没见过 → 第一次发现它有评论，同样全部报新增（之前没有基线，不是假新闻）；
+    //   - 有真实基线（comment_count 缓存滞后）→ 按 cid 去重，只报比 max 新的。
+    // 首次运行（无状态文件）不报新增：整份摘要只报「无基线」。
+    const patrol = stats.patrol;
+    for (const video of zeroCommentVideos) {
+        const awemeId = String(video?.aweme_id ?? '').trim();
+        if (!awemeId) continue;
+
+        const remainingMs = deadlineMs - Date.now();
+        if (remainingMs < PATROL_MIN_BUDGET_MS) {
+            patrol.skippedBudget = true;
+            break;
+        }
+
+        const prev = digestState.seen_comments[awemeId];
+        const baselined = Boolean(prev) && prev.baselined === true;
+        const seenSet = new Set((baselined && prev.seen_cids ? prev.seen_cids : []).map(String));
+        // 有真实基线说明 `videos` 的 0 是缓存滞后：按早停读增量，别把旧评论重报。
+        const stopCid = baselined ? String(prev.max_cid_by_time || '') : '';
+
+        const args = ['douyin', 'comments', awemeId, '--limit', String(ZERO_COMMENT_PATROL_LIMIT)];
+        if (stopCid) args.push('--stop-at-cid', stopCid);
+        args.push('-f', 'json');
+        const timeoutSec = Math.max(10, Math.min(ZERO_COMMENT_CAP_SEC, Math.floor(remainingMs / 1000)));
+        const res = run(args, true, timeoutSec);
+        patrol.queried += 1;
+
+        if (isTimeoutFailure(res)) {
+            patrol.timedOut += 1;
+            stats.failures += 1;
+            annotateLast(`巡检超时跳过（>${timeoutSec}s）`);
+            continue;
+        }
+        if (!(res.env && res.env.ok === true)) {
+            patrol.failures += 1;
+            stats.failures += 1;
+            continue;
+        }
+
+        const rows = res.rows;
+        const stoppedEarly = rows.length > 0 && rows[0].stopped_at_known === true;
+        annotateLast(rows.length === 0
+            ? (stopCid ? `巡检早停@${String(stopCid).slice(0, 8)}（无新增）` : '巡检：仍然没有评论')
+            : stoppedEarly
+                ? `巡检早停@${String(stopCid).slice(0, 8)}`
+                : '巡检：发现第一批评论');
+
+        let newForVideo = 0;
+        for (const row of rows) {
+            const cid = toCid(row);
+            if (!cid) {
+                stats.cidless += 1;
+                continue;
+            }
+            const item = {
+                awemeId,
+                cid,
+                title: oneLine(video?.title, 30) || '(无标题)',
+                user: oneLine(row?.user, 20) || '-',
+                time: oneLine(row?.time, 20) || '-',
+                text: oneLine(row?.text, 60) || '（空）',
+                rawTime: commentTime(row),
+            };
+            baseline.push(item);
+            if (!firstRun && !seenSet.has(cid)) {
+                collected.push(item);
+                newForVideo += 1;
+            }
+        }
+        if (newForVideo > 0) patrol.newVideos += 1;
+
+        const total = Number(rows[0]?.total ?? rows.length);
+        if (!stoppedEarly && Number.isFinite(total) && total > rows.length) {
+            stats.beyondWindowTotal += total - rows.length;
+        }
+
+        const freshByTime = [...baseline.filter((i) => i.awemeId === awemeId)]
+            .sort((a, b) => String(b.rawTime).localeCompare(String(a.rawTime)))
+            .map((i) => i.cid);
+        nextSeen[awemeId] = {
+            max_cid_by_time: freshByTime[0] || (prev && prev.max_cid_by_time) || '',
+            seen_cids: mergeSeenCids(prev ? prev.seen_cids : [], freshByTime),
+            baselined: true,
+            // 没有评论（且不是早停）才记「已知零评论」；早停到 0 行说明有旧评论。
+            empty_checked_at: !stopCid && rows.length === 0 ? isoLocal(new Date()) : '',
         };
     }
 
@@ -736,7 +894,8 @@ function collectNewComments({ opts, run, health, deadlineMs, digestState, firstR
     // included. Writing state after a total failure would record "I read these and
     // nothing was new" for comments nobody read: on the next run the un-read ones
     // come back as "new", and on a first run it silently kills the baseline forever.
-    const succeeded = stats.queried - stats.failures;
+    const attempted = stats.queried + patrol.queried;
+    const succeeded = attempted - stats.failures;
     if (succeeded > 0) {
         try {
             writeStateAtomic(STATE_FILE, { seen_comments: nextSeen, last_run: isoLocal(new Date()) });
@@ -744,7 +903,7 @@ function collectNewComments({ opts, run, health, deadlineMs, digestState, firstR
         } catch (err) {
             stats.stateNote = `状态写入失败（${err && (err.code || err.message)}），下次运行会重复报同一批评论`;
         }
-    } else if (stats.queried === 0) {
+    } else if (attempted === 0) {
         stats.stateNote = '没有成功的 comments 请求，状态未更新';
     } else {
         stats.stateNote = 'comments 全部失败，状态未更新（避免丢基线）';
@@ -759,7 +918,8 @@ function collectNewComments({ opts, run, health, deadlineMs, digestState, firstR
 // ifs) keeps the renderer and the 健康 summary from disagreeing.
 function commentOutcome(result) {
     if (result.fatal) return 'videos-failed';
-    const attempted = result.queried;
+    // 巡检（零评论作品）也是一次真实的 comments 读取：只算主循环会把它当成「一个都没查」。
+    const attempted = result.queried + (result.patrol ? result.patrol.queried : 0);
     const okCount = attempted - result.failures;
     if (attempted > 0 && okCount === 0) return 'all-failed';
     // Nothing was read at all, yet at least one listed video was expected to carry
@@ -800,7 +960,7 @@ function renderCommentSection(lines, result) {
         return;
     }
 
-    const okCount = result.queried - result.failures;
+    const okCount = (result.queried + (result.patrol ? result.patrol.queried : 0)) - result.failures;
     // Mixed run: some videos were read, some were not. The count below is only what
     // the readable ones showed, so the caveat goes first — right under the headline —
     // instead of being buried after a list that looks complete.
@@ -1026,7 +1186,23 @@ function buildDigest(opts) {
                 ? `（${commentResult.incrementalVideos} 个增量 / ${commentResult.baselineRuns} 个建基线`
                     + ` / ${commentResult.timedOutVideos} 个超时跳过）`
                 : '';
-            lines.push(`- 查了 ${commentResult.queried} 个作品${breakdown} · 跳过 ${commentResult.skippedZero} 个零评论作品 · 新增 ${newLabel}${beyondTail}`);
+            // 全量模式下零评论作品是「巡检」不是「跳过」：跳过 0 个会掩盖真实成本。
+            const zeroLabel = commentResult.allMode
+                ? `零评论巡检 ${commentResult.patrol.queried} 个`
+                : `跳过 ${commentResult.skippedZero} 个零评论作品`;
+            lines.push(`- 查了 ${commentResult.queried} 个作品${breakdown} · ${zeroLabel} · 新增 ${newLabel}${beyondTail}`);
+            if (commentResult.allMode) {
+                const { patrol } = commentResult;
+                const pending = Math.max(0, patrol.candidates - patrol.queried);
+                const tail = patrol.skippedBudget
+                    ? `（共 ${patrol.candidates} 个，预算不足还有 ${pending} 个未巡检）`
+                    : patrol.timedOut > 0
+                        ? `（${patrol.timedOut} 个超时跳过，见上面各条）`
+                        : '';
+                // 要求的那一行：巡检成本必须一眼可见，否则「查了 10 个」和「查了 19 个」
+                // 在健康段里长得一模一样。
+                lines.push(`- 零评论作品巡检：查了 ${patrol.queried} 个，发现 ${patrol.newVideos} 个有新评论${tail}`);
+            }
             if (commentResult.budgetExhausted) {
                 lines.push(
                     `- 预算耗尽：只查了 ${commentResult.queried}/${commentResult.videosListed} 个作品，`
@@ -1038,6 +1214,9 @@ function buildDigest(opts) {
             }
             if (commentResult.baselinedVideos > 0 && !commentResult.firstRun) {
                 lines.push(`- ${commentResult.baselinedVideos} 个作品首次见到（无基线），其评论已记为基线、未计入新增`);
+            }
+            if (commentResult.baselineLostVideos > 0) {
+                lines.push(`- ${commentResult.baselineLostVideos} 个作品的基线丢失（seen_cids 为空），本次只重建基线、未把旧评论重报为新增`);
             }
             if (commentResult.cidless > 0) {
                 lines.push(`- 有 ${commentResult.cidless} 条评论没有 cid，无法去重，已忽略`);

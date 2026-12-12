@@ -20,7 +20,7 @@
 ## 会话 / 域名证据
 
 - 实测 `OPENCLI_BROWSER_COMMAND_TIMEOUT=180 opencli douyin whoami -f json`（exit 0）：
-  `{"ok":true,"data":{"id":"7694943210296722481","username":"The wang","followers":43,"logged_in":true,"site":"douyin"}}`
+  `{"ok":true,"data":{"id":"7000000000000000000","username":"示例用户","followers":0,"logged_in":true,"site":"douyin"}}`
   默认 60s 会超时（`exitCode 75`）。
 - `clis/douyin/auth.js`：只认 **creator.douyin.com** 域的 `sessionid|uid_tt|passport_csrf_token`，verify 打 `.../web/api/media/user/info/?aid=1128` → 拿的是**创作者中心**会话。
 - 域名：15 个命令 `creator.douyin.com`；`detail`/`search`/`user-videos` 为 `www.douyin.com`。同一 Chrome profile 共享 cookie，故 creator 侧私信零新增登录；www 侧页面也能开，只是 domain 写 `www.douyin.com` 且 `navigateBefore:false` 自行 `goto`。

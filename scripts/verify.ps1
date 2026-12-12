@@ -20,11 +20,17 @@
 # _common.ps1); it is polled for up to 180s before giving up.
 #
 # Usage:
-#   pwsh -NoProfile -File scripts\verify.ps1
-#   pwsh -NoProfile -File scripts\verify.ps1 -Group "Pcb" -TimeoutSec 110
-#   pwsh -NoProfile -File scripts\verify.ps1 -SkipAdapterCheck
-#   pwsh -NoProfile -File scripts\verify.ps1 -AwemeId 7717139893512926629
-#   pwsh -NoProfile -File scripts\verify.ps1 -SkipGroupSend
+#   pwsh -NoProfile -File scripts\verify.ps1 -Group "<你的群名>"
+#   pwsh -NoProfile -File scripts\verify.ps1 -Group "<你的群名>" -AwemeId <你的作品ID>
+#   pwsh -NoProfile -File scripts\verify.ps1 -Group "<你的群名>" -TimeoutSec 110
+#   pwsh -NoProfile -File scripts\verify.ps1 -Group "<你的群名>" -SkipAdapterCheck
+#   pwsh -NoProfile -File scripts\verify.ps1 -Group "<你的群名>" -SkipGroupSend
+#
+# -Group is REQUIRED and has no default: name a conversation (group or 1:1) that
+# exists in YOUR logged-in account, otherwise 4 of the 8 steps have nothing to
+# point at. -AwemeId is OPTIONAL and has no default either: leave it out and the
+# comments step is reported as SKIP instead of being run against a placeholder
+# id; pass a video id that actually has comments to exercise the read path.
 #
 # Browser-bridge transients are retried ONCE, in place: a non-zero exit whose
 # stdout/stderr matches a known bridge drop ("Detached while handling command",
@@ -39,11 +45,13 @@
 
 [CmdletBinding()]
 param(
-    [string]$Group = 'Pcb',
-    # 310+ comments at the time of writing: the step needs a video that can
-    # actually fill --limit 5. Point this at one with 0 comments and the step
-    # reports SKIP (a video with no comments is not a failure).
-    [string]$AwemeId = '7717139893512926629',
+    # No default on purpose: the repo ships without any real conversation name.
+    # Pass a group (or 1:1) that exists in your own account.
+    [string]$Group = '',
+    # No default on purpose: never point the public repo at a real video id.
+    # Leave empty -> the comments step is SKIP. Pass a video with comments to
+    # run that step for real (--limit 5 has to be fillable).
+    [string]$AwemeId = '',
     [int]$TimeoutSec = 110,
     [switch]$SkipAdapterCheck,
     # Keeps verify away from write commands entirely: the group-send dry-run step
@@ -56,11 +64,7 @@ $ErrorActionPreference = 'Stop'
 . "$PSScriptRoot\_common.ps1"
 
 if ([string]::IsNullOrWhiteSpace($Group)) {
-    Write-Host '[verify] ERROR -Group must not be empty.' -ForegroundColor Red
-    exit 2
-}
-if ([string]::IsNullOrWhiteSpace($AwemeId)) {
-    Write-Host '[verify] ERROR -AwemeId must not be empty.' -ForegroundColor Red
+    Write-Host '[verify] ERROR -Group must not be empty: pass a conversation name that exists in your own account (e.g. -Group "我的群").' -ForegroundColor Red
     exit 2
 }
 if ($TimeoutSec -lt 20) {
@@ -184,7 +188,7 @@ try {
     Write-DyImBanner 'verify douyin IM capability (read-only + group-send dry-run)'
     Write-Host "opencli     : $opencli"
     Write-Host "group       : $Group"
-    Write-Host "aweme       : $AwemeId  (comments step)"
+    Write-Host "aweme       : $(if ([string]::IsNullOrWhiteSpace($AwemeId)) { '(not given: comments step will be SKIP)' } else { $AwemeId })"
     Write-Host "group-send  : $(if ($SkipGroupSend) { 'SKIP (-SkipGroupSend)' } else { 'dry-run only (never --confirm)' })"
     Write-Host "timeout     : ${TimeoutSec}s  ($($script:DyImTimeoutEnvVar)=$TimeoutSec)"
     Write-Host 'order       : serial (the shipped commands share one warm browser tab)'
@@ -339,40 +343,49 @@ try {
     # different -AwemeId, not a failure -> SKIP. exit 66 means the video is
     # missing/deleted/unreadable, which IS a failure here (unlike `inbox
     # --unread`, where 66 is "nothing unread"): do not blur the two.
-    Write-DyImBanner "6/8 comments `"$AwemeId`" --limit 5"
-    $r6 = Invoke-VerifyStep -Exe $opencli -Arguments @('douyin', 'comments', $AwemeId, '--limit', '5', '-f', 'json')
-    $e6 = ConvertFrom-DyImEnvelope $r6.Stdout
-    $list6 = Get-DyImRows $e6
-    if ($r6.ExitCode -eq 66) {
-        Add-Row 'comments' 'FAIL' $r6.DurationMs ("exit=66: video {0} missing/unreadable {1}" -f $AwemeId, (Get-DyImFailureDetail $r6 $e6)) -Step $r6
-    } elseif ($r6.ExitCode -ne 0) {
-        Add-Row 'comments' 'FAIL' $r6.DurationMs ("exit={0} {1}" -f $r6.ExitCode, (Get-DyImFailureDetail $r6 $e6)) -Step $r6
-    } elseif ($list6.Count -lt 1) {
-        Add-Row 'comments' 'SKIP' $r6.DurationMs ("exit=0 but 0 comments for aweme $AwemeId (该视频没有评论: not a failure; pass -AwemeId to verify a commented video)") -Step $r6
+    # No -AwemeId: SKIP this step rather than run it against a placeholder id
+    # (a placeholder just fails somewhere confusing). Pass -AwemeId <你的作品ID>
+    # to actually verify a video that has comments.
+    if ([string]::IsNullOrWhiteSpace($AwemeId)) {
+        Write-DyImBanner '6/8 comments (SKIPPED: no -AwemeId given)'
+        Add-Row 'comments' 'SKIP' 0 '-AwemeId not given: 未提供 -AwemeId，跳过评论验收（pass -AwemeId <你的作品ID> to verify a commented video）'
         $skipped++
     } else {
-        $problems6 = @()
-        $required6 = @('index', 'cid', 'user', 'text', 'time', 'total', 'has_more')
-        $missing6 = @()
-        foreach ($field in $required6) {
-            foreach ($row in $list6) {
-                if (-not (Test-DyImHasField $row $field)) { $missing6 += $field; break }
-            }
-        }
-        if ($missing6.Count -gt 0) { $problems6 += "missing field(s): $($missing6 -join ', ')" }
-        $total6 = ConvertTo-DyImInt $list6[0].total 0
-        if ($total6 -le 0) { $problems6 += 'total<=0' }
-        # --limit 5 asks for 5 rows; a video with fewer comments than that is
-        # still a healthy read, so expect min(5,total) like group-members does.
-        $expected6 = [Math]::Min(5, $(if ($total6 -gt 0) { $total6 } else { 5 }))
-        if ($list6.Count -ne $expected6) { $problems6 += "rows=$($list6.Count) expected=$expected6" }
-        $problems6 = @($problems6 | Select-Object -Unique)
-        if ($problems6.Count -gt 0) {
-            Add-Row 'comments' 'FAIL' $r6.DurationMs ("total=$total6 rows=$($list6.Count) :: " + ($problems6 -join '; ')) -Step $r6
+        Write-DyImBanner "6/8 comments `"$AwemeId`" --limit 5"
+        $r6 = Invoke-VerifyStep -Exe $opencli -Arguments @('douyin', 'comments', $AwemeId, '--limit', '5', '-f', 'json')
+        $e6 = ConvertFrom-DyImEnvelope $r6.Stdout
+        $list6 = Get-DyImRows $e6
+        if ($r6.ExitCode -eq 66) {
+            Add-Row 'comments' 'FAIL' $r6.DurationMs ("exit=66: video {0} missing/unreadable {1}" -f $AwemeId, (Get-DyImFailureDetail $r6 $e6)) -Step $r6
+        } elseif ($r6.ExitCode -ne 0) {
+            Add-Row 'comments' 'FAIL' $r6.DurationMs ("exit={0} {1}" -f $r6.ExitCode, (Get-DyImFailureDetail $r6 $e6)) -Step $r6
+        } elseif ($list6.Count -lt 1) {
+            Add-Row 'comments' 'SKIP' $r6.DurationMs ("exit=0 but 0 comments for aweme $AwemeId (该视频没有评论: not a failure; pass -AwemeId to verify a commented video)") -Step $r6
+            $skipped++
         } else {
-            $hasMore6 = [string]$list6[0].has_more
-            Add-Row 'comments' 'PASS' $r6.DurationMs ("total={0} rows={1} first={2} has_more={3}" -f $total6, $list6.Count, (Get-TextPreview $list6[0].text 20), $hasMore6) -Step $r6
-            if ($r6.DurationMs -gt $slowestMs) { $slowestMs = $r6.DurationMs }
+            $problems6 = @()
+            $required6 = @('index', 'cid', 'user', 'text', 'time', 'total', 'has_more')
+            $missing6 = @()
+            foreach ($field in $required6) {
+                foreach ($row in $list6) {
+                    if (-not (Test-DyImHasField $row $field)) { $missing6 += $field; break }
+                }
+            }
+            if ($missing6.Count -gt 0) { $problems6 += "missing field(s): $($missing6 -join ', ')" }
+            $total6 = ConvertTo-DyImInt $list6[0].total 0
+            if ($total6 -le 0) { $problems6 += 'total<=0' }
+            # --limit 5 asks for 5 rows; a video with fewer comments than that is
+            # still a healthy read, so expect min(5,total) like group-members does.
+            $expected6 = [Math]::Min(5, $(if ($total6 -gt 0) { $total6 } else { 5 }))
+            if ($list6.Count -ne $expected6) { $problems6 += "rows=$($list6.Count) expected=$expected6" }
+            $problems6 = @($problems6 | Select-Object -Unique)
+            if ($problems6.Count -gt 0) {
+                Add-Row 'comments' 'FAIL' $r6.DurationMs ("total=$total6 rows=$($list6.Count) :: " + ($problems6 -join '; ')) -Step $r6
+            } else {
+                $hasMore6 = [string]$list6[0].has_more
+                Add-Row 'comments' 'PASS' $r6.DurationMs ("total={0} rows={1} first={2} has_more={3}" -f $total6, $list6.Count, (Get-TextPreview $list6[0].text 20), $hasMore6) -Step $r6
+                if ($r6.DurationMs -gt $slowestMs) { $slowestMs = $r6.DurationMs }
+            }
         }
     }
 

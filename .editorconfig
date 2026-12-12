@@ -1,0 +1,24 @@
+# EditorConfig — https://editorconfig.org
+# 统一 UTF-8 与换行；ps1/cmd 例外，见 .gitattributes（CRLF）。
+root = true
+
+[*]
+charset = utf-8
+end_of_line = lf
+insert_final_newline = true
+trim_trailing_whitespace = true
+indent_style = space
+indent_size = 4
+
+[*.{ps1,cmd}]
+end_of_line = crlf
+
+[*.md]
+indent_size = 2
+trim_trailing_whitespace = false
+
+[*.{json,jsonc,yml,yaml}]
+indent_size = 2
+
+[*.{js,mjs,cjs}]
+indent_size = 4

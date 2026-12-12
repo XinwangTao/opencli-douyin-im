@@ -10,7 +10,7 @@
 - 增：`comments --stop-at-cid <cid>` 早停。评论默认时间倒序，翻到该 cid 立即停止，**不返回它、也不返回更早的**（返回的就是「比它新的」增量）。新增两列 `stopped_at_known`（是否命中早停）与 `scanned`（本次实际扫过多少条，含命中那条）；命中时 `has_more=false`——增量已读全，不算截断。与 `--all` 语义冲突，同时给报 `ArgumentError`（exit 2）。
 - 改：`digest` 支持全量覆盖作品，不再只盯最近 3 个：`--comment-videos all`（别名 `--all-comments`）。有 state 的作品走早停（通常一次请求），没 state 的只抓 5 条建基线，**增量优先**；单作品上限 30s（实测 15s 会误杀）。健康段每个作品标 `早停@cid前8位 / 全量 / 建基线`，汇总行「查了 N 个作品（M 个增量 / K 个建基线 / J 个超时跳过）」。实测 `--comment-videos all`：**135s → 33s**，覆盖 **3 → 9** 个作品（全部有评论的作品）。
 - 增：`tools/archive.mjs` 评论本地存档 + 检索（`sync` / `query` / `stats`）。`tools/.archive/comments-YYYY-MM.jsonl` 按月分文件，按 `cid` **跨文件全局去重**，只追加；目录已 gitignore。实测 sync 2 个作品：新增 22 条 / 42.7s；紧接再跑：新增 0、跳过 22 / 25.7s。
-- 增：`tools/bench.mjs` 性能基线（`run` / `show` / `diff`）。9 条只读用例、默认 2 轮、严格串行；开跑前后探测并发 `opencli` 进程，JSON 记 `environment`（clean / contended）与 `transient_failures`；`--skip-comments` 只测不涉 comments 的 6 条，`--contended` 手工标脏。干净基线（3 轮、已预热）：`inbox` 2916/2989/3001ms、`inbox --unread` 4989/4993/5017、`messages(Pcb)` 7712/8267/9045、`group-announcements` 995/1948/2035、`group-members(limit 5)` 2008/3000/3001、`videos(limit 5)` 5428/5706/6680、`comments --limit 10` 1102/1793（前 6 条在 `tools/bench-baseline.json` 里；comments 一条来自另一次带 comments 的跑，当前落盘基线是 `skip_comments` 的 6 条）。
+- 增：`tools/bench.mjs` 性能基线（`run` / `show` / `diff`）。9 条只读用例、默认 2 轮、严格串行；开跑前后探测并发 `opencli` 进程，JSON 记 `environment`（clean / contended）与 `transient_failures`；`--skip-comments` 只测不涉 comments 的 6 条，`--contended` 手工标脏。干净基线（3 轮、已预热）：`inbox` 2916/2989/3001ms、`inbox --unread` 4989/4993/5017、`messages(示例群)` 7712/8267/9045、`group-announcements` 995/1948/2035、`group-members(limit 5)` 2008/3000/3001、`videos(limit 5)` 5428/5706/6680、`comments --limit 10` 1102/1793（前 6 条在 `tools/bench-baseline.json` 里；comments 一条来自另一次带 comments 的跑，当前落盘基线是 `skip_comments` 的 6 条）。
 - 记：**已知边界（未修）**——digest 的 state 里作品 key 存在、但 `seen_cids` 是空数组时（`hasBaseline` 只看 key 在不在，不看数组内容），该作品本次读到的评论会全被判成新增。属非常规状态，正常跑不会出现。
 
 ## 0.6.1 — 2026-12-12（域守卫 + 摘要不再把没读到说成没有）
@@ -98,3 +98,11 @@
 - 新增 `opencli douyin messages <关键词|index> [--limit N]`（默认 20，1~200），输出 `index,sender,text,kind`。
 - 实现方式：用户覆盖层 `~/.opencli/clis/douyin/`（`im.js` 共享 helper + 命令各一文件），**不改 npm 包**；删文件即恢复。
 - 4 条命令均 `access:read`：只点开/滚动，不发消息；唯一副作用是点开会话会把该会话标为已读。
+
+## 0.8.0 — 2026-12-12（零评论巡检 + 开源就绪）
+
+- 增：`digest --comment-videos all` 现在**同时巡检零评论作品**。实测旧版 29.8s（9 个零评论作品被跳过）→ 新版 43.0s（19 个全覆盖），仍在 180s 预算内，因此选全量巡检而非轮换。健康段新增「零评论作品巡检：查了 N 个，发现 M 个有新评论」。默认的 `--comment-videos N` 模式仍跳过零评论作品。
+- 修：**基线丢失不再重报**。状态里 key 存在但 `seen_cids` 为空时，旧版会把该作品评论全部当成新增重报；现在用 `baselined` 标记区分「已建基线」与「基线丢失」，后者只提示不重报。
+- 增：`archive query --export csv`（RFC4180 转义 + UTF-8 BOM，Excel 直接打开不乱码）与 `--export md`；`archive` 接进 `tools\dy.ps1`（`sync` 拿锁，`query`/`stats` 本地操作）。
+- 增：开源就绪——`LICENSE`(MIT)、`CONTRIBUTING.md`、`SECURITY.md`、`.editorconfig`、GitHub issue 模板；README 加「它能回答什么问题」「前置条件」「免责声明」「为什么不用官方 API」。
+- 改：**全仓库脱敏**。真实视频 ID、群名、账号昵称、成员 ID/secUid、评论正文全部替换为示例值；`scripts\verify.ps1` 的 `-Group`/`-AwemeId` 默认值改为空（不传则 exit 2 / 该步 SKIP），`tools\bench.mjs` 的默认群名改为占位值。

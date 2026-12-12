@@ -38,7 +38,7 @@ cli({
     name: 'group-send',
     access: 'write',
     description: '往抖音群聊/私信发一条纯文本消息（默认 dry-run：只做只读检查，不输入、不点发送；加 --confirm 才真发）',
-    example: 'opencli douyin group-send "Pcb挂件" "今晚 8 点开会" --confirm',
+    example: 'opencli douyin group-send "示例群" "今晚 8 点开会" --confirm',
     domain: 'www.douyin.com',
     strategy: Strategy.COOKIE,
     navigateBefore: false,

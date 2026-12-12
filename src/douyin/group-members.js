@@ -32,7 +32,7 @@ cli({
     name: 'group-members',
     access: 'read',
     description: '读取抖音群聊的成员列表（关键词或 inbox 的 index），只读；total=群成员总数，truncated=true 表示没取全；群命令建议 --window background（foreground 会把窗口前置抢焦点，偶发成员面板不渲染）',
-    example: 'opencli douyin group-members "Pcb" --limit 5 -f table --window background',
+    example: 'opencli douyin group-members "示例群" --limit 5 -f table --window background',
     domain: 'www.douyin.com',
     strategy: Strategy.COOKIE,
     navigateBefore: false,

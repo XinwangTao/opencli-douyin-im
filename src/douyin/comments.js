@@ -643,7 +643,7 @@ cli({
     browser: true,
     // Share the warm douyin tab: a cold navigate costs 15-20s of opencli's 60s kill.
     siteSession: 'persistent',
-    example: 'opencli douyin comments 7717139893512926629 --limit 20 -f json',
+    example: 'opencli douyin comments 7000000000000000001 --limit 20 -f json',
     args: [
         { name: 'target', positional: true, required: true, help: '视频 ID、视频链接（douyin.com/video/<id>、/note/<id>）或 v.douyin.com 短链' },
         { name: 'limit', type: 'int', default: COMMENT_DEFAULT_LIMIT, help: '最多返回多少条一级评论（1~500，默认 50）' },

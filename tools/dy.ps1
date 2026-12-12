@@ -55,6 +55,10 @@ dy - 抖音只读命令的统一入口（底层是 opencli douyin 的 5 条只�
   dy members  <群> [-Limit N] [-Json]         读群成员（= group-members，含 user_id/total/truncated）
   dy comments <视频id或URL> [-Limit N] [-All|-StopAtCid <cid>] [-WithReplies] [-Json]
                                               读视频评论（= comments，默认 50 条）
+  dy archive sync  [-Videos N] [-Limit M]     抓评论进本地存档（tools\archive.mjs，默认 3 个作品×50 条）
+  dy archive query [-Days N] [-Text 词] [-User 昵称] [-Video id] [-Limit N]
+                   [-Csv|-Json] [-Out 路径]   查本地存档（AND 条件，本地文件，不开浏览器）
+  dy archive stats                            存档概览（总条数 / 覆盖视频 / 按月分文件）
   dy digest   [-Top N] [-Out 路径]            生成每日摘要 Markdown（tools\digest.mjs）
   dy check    [-Group 名称]                   跑 scripts\verify.ps1 验收
   dy doctor                                   环境自检（不开浏览器标签）
@@ -71,8 +75,16 @@ dy - 抖音只读命令的统一入口（底层是 opencli douyin 的 5 条只�
              返回的是「比它新的」增量（= opencli 的 --stop-at-cid）；与 -All 互斥
   -WithReplies comments：附带平台内联的子回复预览（reply_preview）
   -f FMT      输出格式：table(默认) / json / csv / md / yaml / plain
+  -Videos N   archive sync：抓最近 N 个作品（默认 3；也可以用 all）
+  -Days N     archive query：只要最近 N 天（按评论 time）
+  -Text 词    archive query：正文子串匹配（不区分大小写）
+  -User 昵称  archive query：昵称子串匹配（不区分大小写）
+  -Video id   archive query：按 aweme_id 精确匹配
+  -Csv        archive query：导出 CSV（UTF-8 BOM + RFC4180 转义，Excel 直开不乱码）
+  -Json       archive query：导出 JSON；与 -Csv 互斥（同给直接 exit 2）
   -Top N      digest 最多列多少条未读（默认 5）
-  -Out PATH   digest 额外写入文件（UTF-8）
+  -Out PATH   digest 额外写入文件（UTF-8）；archive query 把结果写进该文件
+               （不给则打 stdout；相对路径按当前目录解析）
   -Group X    check 用哪个群做验收（默认用 scripts\verify.ps1 的默认群）
   -TimeoutSec N   单条浏览器命令超时秒数（默认 110，写入 OPENCLI_BROWSER_COMMAND_TIMEOUT）
   -Unread     inbox 的 --unread 开关
@@ -93,10 +105,12 @@ dy - 抖音只读命令的统一入口（底层是 opencli douyin 的 5 条只�
   dy inbox --unread
   dy messages 示例群 --limit 40
   dy members 示例群 --json | ConvertFrom-Json
-  dy comments 7717139893512926629 -Limit 3
-  dy comments 7717139893512926629 -All -WithReplies -Json | ConvertFrom-Json
-  dy comments 7717139893512926629 -Limit 20 -StopAtCid 7718302738086101770 -Json
+  dy comments 7000000000000000001 -Limit 3
+  dy comments 7000000000000000001 -All -WithReplies -Json | ConvertFrom-Json
+  dy comments 7000000000000000001 -Limit 20 -StopAtCid 7000000000000000002 -Json
   dy digest --top 10 --out digest.md
+  dy archive sync -Videos 2 -Limit 20
+  dy archive query -Days 7 -Csv -Out 评论.csv
   dy check
 
 退出码:
@@ -468,6 +482,12 @@ $unreadFlag = $false
 $allFlag    = $false
 $repliesFlag = $false
 $stopAtCid  = $null
+$csvFlag    = $false
+$days       = $null
+$textNeedle = $null
+$userNeedle = $null
+$videoId    = $null
+$videosArg  = $null
 
 $i = 0
 while ($i -lt $argv.Count) {
@@ -545,6 +565,41 @@ while ($i -lt $argv.Count) {
         $i += 2
         continue
     }
+    elseif ($low -in @('-csv', '--csv')) {
+        $csvFlag = $true
+        $i++
+        continue
+    }
+    elseif ($low -in @('-days', '--days')) {
+        if (-not $next) { Write-DyError '缺少 -Days 的取值'; exit 2 }
+        $days = $next
+        $i += 2
+        continue
+    }
+    elseif ($low -in @('-text', '--text')) {
+        if (-not $next) { Write-DyError '缺少 -Text 的取值'; exit 2 }
+        $textNeedle = $next
+        $i += 2
+        continue
+    }
+    elseif ($low -in @('-user', '--user')) {
+        if (-not $next) { Write-DyError '缺少 -User 的取值'; exit 2 }
+        $userNeedle = $next
+        $i += 2
+        continue
+    }
+    elseif ($low -in @('-video', '--video')) {
+        if (-not $next) { Write-DyError '缺少 -Video 的取值（aweme_id）'; exit 2 }
+        $videoId = $next
+        $i += 2
+        continue
+    }
+    elseif ($low -in @('-videos', '--videos')) {
+        if (-not $next) { Write-DyError '缺少 -Videos 的取值（正整数或 all）'; exit 2 }
+        $videosArg = $next
+        $i += 2
+        continue
+    }
 
     if ($tok.StartsWith('-')) {
         $extra.Add($tok)
@@ -599,6 +654,28 @@ if ($timeoutSec -notmatch '^\d+$') {
 $timeoutSec = [int]$timeoutSec
 if ($timeoutSec -lt 20 -or $timeoutSec -gt 600) {
     Write-DyError "-TimeoutSec 必须落在 20~600 秒（收到 $timeoutSec）"
+    exit 2
+}
+
+# archive-only flags. Refusing them on the other verbs beats forwarding them to
+# opencli as unknown flags (where they'd fail late, after a warm-tab round trip).
+$archiveOnly = New-Object System.Collections.Generic.List[string]
+if ($csvFlag) { $archiveOnly.Add('-Csv') }
+if ($null -ne $days) { $archiveOnly.Add('-Days') }
+if ($null -ne $textNeedle) { $archiveOnly.Add('-Text') }
+if ($null -ne $userNeedle) { $archiveOnly.Add('-User') }
+if ($null -ne $videoId) { $archiveOnly.Add('-Video') }
+if ($null -ne $videosArg) { $archiveOnly.Add('-Videos') }
+if ($verb -ne 'archive' -and $archiveOnly.Count -gt 0) {
+    Write-DyError ("$($archiveOnly -join ' / ') 只对 dy archive 有效（当前子命令：$verb）")
+    exit 2
+}
+if ($null -ne $days -and ($days -notmatch '^\d+$' -or [int]$days -lt 1)) {
+    Write-DyError "-Days 必须是正整数（收到 '$days'）"
+    exit 2
+}
+if ($null -ne $videosArg -and $videosArg -ne 'all' -and ($videosArg -notmatch '^\d+$' -or [int]$videosArg -lt 1)) {
+    Write-DyError "-Videos 必须是正整数或 all（收到 '$videosArg'）"
     exit 2
 }
 
@@ -778,6 +855,113 @@ switch ($verb) {
         $script:DoctorExit = 0
         Invoke-DyDoctor
         exit $script:DoctorExit
+    }
+
+    'archive' {
+        # 薄封装：所有过滤/排序/转义都在 tools\archive.mjs 里，这里只做参数翻译。
+        $archivePath = Join-Path $script:ToolDir 'archive.mjs'
+        if (-not (Test-Path -LiteralPath $archivePath)) {
+            Write-DyError "找不到 $archivePath"
+            exit 1
+        }
+        $node = Get-Command node -ErrorAction SilentlyContinue
+        if (-not $node) {
+            Write-DyError '找不到 node（archive 需要 Node.js）'
+            exit 1
+        }
+
+        $archiveSub = if ([string]::IsNullOrWhiteSpace($target)) { '' } else { $target.ToLowerInvariant() }
+        if ($archiveSub -notin @('sync', 'query', 'stats')) {
+            $got = if ([string]::IsNullOrWhiteSpace($target)) { '没给' } else { "收到 '$target'" }
+            Write-DyError "archive 需要子命令 sync / query / stats（$got）。用法：dy archive <sync|query|stats> …"
+            exit 2
+        }
+
+        # -Csv 与 -Json/-f 互斥。在 dy 层就拦住：等 archive.mjs 报错也行，但那时
+        # 用户已经以为拿到的是 CSV 了。
+        if ($csvFlag -and $format -notin @('table', 'csv')) {
+            $formatLabel = if ($format -eq 'json') { '-Json' } else { "-f $format" }
+            Write-DyError "-Csv 与 $formatLabel 互斥：要 CSV 去掉 $formatLabel；要 $formatLabel 去掉 -Csv"
+            exit 2
+        }
+        if ($archiveSub -eq 'query' -and $format -notin @('table', 'csv', 'json', 'md')) {
+            Write-DyError "archive query 只支持 table/csv/json/md（收到 -f $format）"
+            exit 2
+        }
+
+        # 哪些开关只对 query 有效：sync 只有 -Videos/-Limit，stats 什么都不收。
+        $queryOnly = New-Object System.Collections.Generic.List[string]
+        if ($csvFlag) { $queryOnly.Add('-Csv') }
+        if ($format -ne 'table') { $queryOnly.Add('-Json/-f') }
+        if ($null -ne $days) { $queryOnly.Add('-Days') }
+        if ($null -ne $textNeedle) { $queryOnly.Add('-Text') }
+        if ($null -ne $userNeedle) { $queryOnly.Add('-User') }
+        if ($null -ne $videoId) { $queryOnly.Add('-Video') }
+        if ($null -ne $outFile) { $queryOnly.Add('-Out') }
+        if ($archiveSub -ne 'query' -and $queryOnly.Count -gt 0) {
+            Write-DyError ("$($queryOnly -join ' / ') 只对 dy archive query 有效（当前：archive $archiveSub）")
+            exit 2
+        }
+        if ($archiveSub -ne 'sync' -and $null -ne $videosArg) {
+            Write-DyError "-Videos 只对 dy archive sync 有效（当前：archive $archiveSub）"
+            exit 2
+        }
+
+        $nodeArgs = New-Object System.Collections.Generic.List[string]
+        $nodeArgs.Add($archivePath)
+        $nodeArgs.Add($archiveSub)
+
+        if ($archiveSub -eq 'sync') {
+            if ($null -ne $videosArg) { $nodeArgs.Add('--videos'); $nodeArgs.Add([string]$videosArg) }
+            if ($limit) { $nodeArgs.Add('--limit'); $nodeArgs.Add([string]$limit) }
+        }
+        elseif ($archiveSub -eq 'query') {
+            if ($null -ne $days) { $nodeArgs.Add('--days'); $nodeArgs.Add([string]$days) }
+            if ($null -ne $textNeedle) { $nodeArgs.Add('--text'); $nodeArgs.Add([string]$textNeedle) }
+            if ($null -ne $userNeedle) { $nodeArgs.Add('--user'); $nodeArgs.Add([string]$userNeedle) }
+            if ($null -ne $videoId) { $nodeArgs.Add('--video'); $nodeArgs.Add([string]$videoId) }
+            if ($limit) { $nodeArgs.Add('--limit'); $nodeArgs.Add([string]$limit) }
+            if ($csvFlag -or $format -eq 'csv') { $nodeArgs.Add('--export'); $nodeArgs.Add('csv') }
+            elseif ($format -eq 'json') { $nodeArgs.Add('--json') }
+            elseif ($format -eq 'md') { $nodeArgs.Add('--export'); $nodeArgs.Add('md') }
+            if ($null -ne $outFile) { $nodeArgs.Add('--out'); $nodeArgs.Add([string]$outFile) }
+        }
+
+        # 未知 -flag 原样转发（其它子命令也是这个约定）；多出来的位置参数没有意义。
+        foreach ($e in $extra) {
+            if ($e.StartsWith('-')) { $nodeArgs.Add($e) }
+            else {
+                Write-DyError "archive $archiveSub 不接受位置参数 '$e'"
+                exit 2
+            }
+        }
+
+        if ($archiveSub -eq 'sync') {
+            # sync 会调 opencli douyin videos/comments（要暖标签），必须和别的数据
+            # 命令一样串行；query/stats 只读本地 JSONL，不碰浏览器，也就不拿锁。
+            $lockHeld = $false
+            $code = 0
+            try {
+                try {
+                    $lockHeld = Enter-DyLock -TimeoutSec $script:LockTimeout -StaleSec $script:StaleSec
+                }
+                catch {
+                    Write-DyError $_.Exception.Message
+                    exit 1
+                }
+                $env:OPENCLI_BROWSER_COMMAND_TIMEOUT = [string]$timeoutSec
+                & node @nodeArgs
+                $code = $LASTEXITCODE
+            }
+            finally {
+                if ($lockHeld) { Exit-DyLock }
+            }
+            if ($null -eq $code) { $code = 1 }
+            exit $code
+        }
+
+        & node @nodeArgs
+        exit $LASTEXITCODE
     }
 
     default {

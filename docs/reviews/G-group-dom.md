@@ -42,7 +42,7 @@ innerText 行序：`0 昵称 / 1 身份tag(普通成员无此行) / 2 时间 / 3
 ```js
 const fk=Object.keys(row).find(k=>k.startsWith('__reactFiber'));
 const p=row[fk].return.memoizedProps; // {conversationId,participant,isSocialGroup,title}
-p.participant // {userId:"61528…",secUid:"MS4wLjABAAAA…",alias:"",role:"2",sortOrder:{…}}
+p.participant // {userId:"7000000000000000000",secUid:"示例secUid…",alias:"",role:"2",sortOrder:{…}}
 ```
 role 与 DOM tag 逐条吻合，无在线状态。
 **规模**：500 群 `7+493`、`61320/557`；34 群 `1+33`、`2360/557`；两者挂载行均 11（sh/ch）。行高 67、段头 107（`61320≈500×67`）→ **全量在内存的纯虚拟滚动，非分页**，无「查看更多」，滚到底即真实末位。DOM 恒 ~11 行 → 全量须滚动累积 + userId 去重。改 `scrollTop` 会让虚拟器错位（下滚有效上滚不回），重挂载靠切走再切回。

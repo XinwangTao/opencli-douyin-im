@@ -28,9 +28,9 @@ const HERE = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(HERE, '..');
 const DEFAULT_OUT = path.join(HERE, 'bench-baseline.json');
 
-const DEFAULT_GROUP = 'Pcb';
-// 评论最多的作品（comments total=318），digest 也拿它当样例。
-const DEFAULT_AWEME = '7717139893512926629';
+const DEFAULT_GROUP = '示例群';
+// 占位作品 ID：必须用 --aweme 指定你自己的作品（digest 的增量读法同理）。
+const DEFAULT_AWEME = '7000000000000000001';
 const DEFAULT_RUNS = 2;
 const DEFAULT_TIMEOUT_S = 40;
 const MAX_RUNS = 20;
@@ -63,8 +63,10 @@ const HELP = `用法：
   --runs N         每条的运行轮数，1~${MAX_RUNS}，默认 ${DEFAULT_RUNS}
   --out <path>     run 写 JSON 的路径，默认 tools/bench-baseline.json
   --baseline <p>   show / diff 读的基线路径，默认 tools/bench-baseline.json
-  --group G        群名/关键词，默认 ${DEFAULT_GROUP}
-  --aweme A        评论用例的作品 ID，默认 ${DEFAULT_AWEME}
+  --group G        群名/关键词，默认 ${DEFAULT_GROUP}（占位值，不指向任何真实会话）
+                   必须用 --group 指定你自己的群名，否则 messages / group-* 用例会失败
+  --aweme A        评论用例的作品 ID，默认是占位值 ${DEFAULT_AWEME}
+                   必须用 --aweme 指定你自己的作品 ID 才有意义
   --timeout S      单条超时秒数，${MIN_TIMEOUT_S}~${MAX_TIMEOUT_S}，默认 ${DEFAULT_TIMEOUT_S}
   --no-warm        跳过开跑前的暖标签（数据会偏慢，表头标注「未预热」）
   --skip-comments  跳过 comments 全部用例（limit 10 / limit 50 / stop-at-cid）
