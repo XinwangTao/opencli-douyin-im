@@ -4,6 +4,15 @@
 
 倒序。版本从 `0.1.0` 起；同一天内按修复轮次递增。
 
+## 0.7.0 — 2026-12-12（评论快 7 倍 + 全量覆盖 + 存档 / 基线工具）
+
+- 改：`comments` 单条 **8~19s → 1.1~1.9s**。**根因不是翻页，是每条命令都 `page.goto('/video/<id>')` 打开视频页**：实测这次导航就要 **6774 / 7151ms**（约占一次早停读的 70%），而评论接口只要求「页面在 `douyin.com` 域且已登录」——签名 fetch 是同源请求，视频页本身毫无用处。改法：删掉 `openVideoPage()`，暖标签停在任意已加载的 douyin 文档上就原地发请求；只有空白页 / 异域（冷路径）才导航，那时落到视频页仍是最佳落点。域守卫与「空 body = 签名未就绪」判定都保留。
+- 增：`comments --stop-at-cid <cid>` 早停。评论默认时间倒序，翻到该 cid 立即停止，**不返回它、也不返回更早的**（返回的就是「比它新的」增量）。新增两列 `stopped_at_known`（是否命中早停）与 `scanned`（本次实际扫过多少条，含命中那条）；命中时 `has_more=false`——增量已读全，不算截断。与 `--all` 语义冲突，同时给报 `ArgumentError`（exit 2）。
+- 改：`digest` 支持全量覆盖作品，不再只盯最近 3 个：`--comment-videos all`（别名 `--all-comments`）。有 state 的作品走早停（通常一次请求），没 state 的只抓 5 条建基线，**增量优先**；单作品上限 30s（实测 15s 会误杀）。健康段每个作品标 `早停@cid前8位 / 全量 / 建基线`，汇总行「查了 N 个作品（M 个增量 / K 个建基线 / J 个超时跳过）」。实测 `--comment-videos all`：**135s → 33s**，覆盖 **3 → 9** 个作品（全部有评论的作品）。
+- 增：`tools/archive.mjs` 评论本地存档 + 检索（`sync` / `query` / `stats`）。`tools/.archive/comments-YYYY-MM.jsonl` 按月分文件，按 `cid` **跨文件全局去重**，只追加；目录已 gitignore。实测 sync 2 个作品：新增 22 条 / 42.7s；紧接再跑：新增 0、跳过 22 / 25.7s。
+- 增：`tools/bench.mjs` 性能基线（`run` / `show` / `diff`）。9 条只读用例、默认 2 轮、严格串行；开跑前后探测并发 `opencli` 进程，JSON 记 `environment`（clean / contended）与 `transient_failures`；`--skip-comments` 只测不涉 comments 的 6 条，`--contended` 手工标脏。干净基线（3 轮、已预热）：`inbox` 2916/2989/3001ms、`inbox --unread` 4989/4993/5017、`messages(Pcb)` 7712/8267/9045、`group-announcements` 995/1948/2035、`group-members(limit 5)` 2008/3000/3001、`videos(limit 5)` 5428/5706/6680、`comments --limit 10` 1102/1793（前 6 条在 `tools/bench-baseline.json` 里；comments 一条来自另一次带 comments 的跑，当前落盘基线是 `skip_comments` 的 6 条）。
+- 记：**已知边界（未修）**——digest 的 state 里作品 key 存在、但 `seen_cids` 是空数组时（`hasBaseline` 只看 key 在不在，不看数组内容），该作品本次读到的评论会全被判成新增。属非常规状态，正常跑不会出现。
+
 ## 0.6.1 — 2026-12-12（域守卫 + 摘要不再把没读到说成没有）
 
 - 修：`comments` 新增**域守卫**——发请求前先确认页面确实在 `douyin.com` 域，不在就主动导航过去。修的是暖标签停在别的域时相对 URL 的 fetch 抛 `Failed to fetch`、旧版误报成「签名未补齐」的真 bug。

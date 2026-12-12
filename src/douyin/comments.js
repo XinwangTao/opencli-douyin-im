@@ -88,6 +88,30 @@ const DEBUG_TIMING = (() => {
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
+/**
+ * Phase stopwatch for `OPENCLI_DY_DEBUG=1`.
+ *
+ * The command's fixed cost is paid BEFORE the first page and was invisible: the
+ * per-page trace only started at `page=1`, so an early stop that took 19s showed
+ * one row and told nobody where the time went. Every fixed-cost step now stamps
+ * its own finish time and its own duration.
+ */
+function makeTimer(label = 'douyin comments') {
+    const originAt = Date.now();
+    let lastAt = originAt;
+    return {
+        /** Total since the command started (or since the last lap). */
+        lap(name) {
+            if (!DEBUG_TIMING) return;
+            const now = Date.now();
+            console.error(
+                `[${label}] ⏱ ${name}: +${now - lastAt}ms (累计 ${now - originAt}ms)`,
+            );
+            lastAt = now;
+        },
+    };
+}
+
 // ── Signature readiness + one retry ─────────────────────────────────────────
 // Measured on a live page (2026-12), same URL, same cookies, one process:
 //   * `window.fetch` (douyin's byted SDK wrapper) -> HTTP 200, 269,428 bytes of JSON
@@ -119,6 +143,11 @@ export function buildSignReadyEvaluate() {
     })`;
 }
 
+/** "The next fetch will be signed" — the one fact both probes agree on. */
+export function isSignReady(probe) {
+    return !!probe && !probe.error && probe.hook === true && probe.readyState === 'complete';
+}
+
 /**
  * Poll until in-page fetch is signed, bounded by SIGN_READY_TIMEOUT_MS.
  *
@@ -126,21 +155,41 @@ export function buildSignReadyEvaluate() {
  * never appears we return the last probe and let the caller's single retry decide.
  * An `evaluate` that fails mid-navigation is exactly what we are waiting out, so
  * it is swallowed and polled again.
+ *
+ * `known` is the probe the caller ALREADY took this command (the domain guard's
+ * `readPageEnv`, which reports the same `hook`/`readyState`). Re-asking the page a
+ * question we just answered is fixed cost with no new information — measured
+ * 400–900ms per invocation before this fast path.
  */
-export async function waitForSignReady(page, timeoutMs = SIGN_READY_TIMEOUT_MS) {
+export async function waitForSignReady(page, timeoutMs = SIGN_READY_TIMEOUT_MS, known = null) {
+    if (isSignReady(known)) {
+        if (DEBUG_TIMING) console.error('[douyin comments] 签名钩子已就绪（沿用域守卫的探测，0ms）');
+        return { readyState: known.readyState, hook: true };
+    }
     const startedAt = Date.now();
     let last = null;
+    let attempts = 0;
     for (;;) {
+        attempts += 1;
         try {
             last = requireEvaluateObject(await page.evaluate(buildSignReadyEvaluate()), '签名就绪探测');
-            if (last.hook === true && last.readyState === 'complete') {
+            if (isSignReady(last)) {
                 if (DEBUG_TIMING) {
-                    console.error(`[douyin comments] 签名钩子就绪（等待 ${Date.now() - startedAt}ms）`);
+                    console.error(
+                        `[douyin comments] 签名钩子就绪（等待 ${Date.now() - startedAt}ms）`,
+                    );
                 }
                 return last;
             }
         } catch (error) {
             last = { error: String((error && error.message) || error) };
+        }
+        if (DEBUG_TIMING) {
+            console.error(
+                `[douyin comments] 签名探测 #${attempts} 未就绪（${Date.now() - startedAt}ms，`
+                + `readyState=${last?.readyState ?? '?'} hook=${last?.hook ?? '?'}`
+                + `${last?.error ? ` error=${last.error}` : ''}）`,
+            );
         }
         if (Date.now() - startedAt >= timeoutMs) {
             if (DEBUG_TIMING) {
@@ -267,7 +316,16 @@ export async function ensureDouyinDomain(page, awemeId, options = {}) {
     const settleMs = Number.isFinite(options.settleMs) ? Math.max(0, options.settleMs) : 1200;
 
     const before = await readPageEnv(page);
-    if (isPageReady(before)) return { navigated: false, target: '', env: before };
+    if (isPageReady(before)) {
+        if (DEBUG_TIMING) {
+            console.error(
+                `[douyin comments] 域守卫通过：已在 ${before.href}`
+                + `（readyState=${before.readyState}，签名钩子=${before.hook ? 'ready' : 'pending'}），不导航`
+                + `（耗时 ${Date.now() - startedAt}ms）`,
+            );
+        }
+        return { navigated: false, target: '', env: before };
+    }
 
     // The video page is the best landing spot (it also warms the SPA the command
     // needs next); the home page is the fallback for a bare id / short link.
@@ -517,30 +575,22 @@ async function currentUrlOf(page) {
 }
 
 /**
- * Land the shared tab on https://www.douyin.com/video/<id>, best effort.
+ * REMOVED: `openVideoPage(page, id)`.
  *
- * Called AFTER ensureDouyinDomain, so the page is already on a loaded douyin
- * document and a failure to reach the exact video route must not fail the run —
- * the comment endpoint only needs the domain. Every check here reads the live
- * document (a cached URL would report success for a navigation that never
- * happened).
+ * It navigated the shared tab to `https://www.douyin.com/video/<id>` before every
+ * read whenever the tab stood on a DIFFERENT video, then polled up to 4s for the
+ * SPA route to land. Measured cost of that navigation on this machine (2026-12,
+ * warm logged-in tab): **6774ms / 7151ms** per invocation — i.e. 70% of a 9–10s
+ * early-stop read, for a page load the endpoint never needed. It was pure fixed
+ * cost, not paging cost: the comment/detail endpoints only require a loaded,
+ * logged-in document on the douyin.com origin (they are same-origin signed
+ * fetches, and the guard below is what proves the document is really there).
+ *
+ * Note the guard still lands on the video page when it MUST navigate (a blank or
+ * foreign tab): that is the cold path, where one navigation is unavoidable and
+ * the video page is the best landing spot. The difference is that a tab which is
+ * already on a loaded douyin document is now left where it is.
  */
-async function openVideoPage(page, id, deadline = Date.now() + DOMAIN_NAV_BUDGET_MS) {
-    if (idFromUrl(await currentUrlOf(page)) === id) return;
-    if (Date.now() >= deadline) return;
-    const target = buildDouyinVideoUrl(id);
-    try {
-        await page.goto(target, { settleMs: 1200 });
-    } catch (error) {
-        if (DEBUG_TIMING) console.error(`[douyin comments] 视频页导航失败（忽略）：${String((error && error.message) || error)}`);
-        return;
-    }
-    // The detail page is a client-side route: poll for the landed id (capped).
-    for (let attempt = 0; attempt < 8 && Date.now() < deadline; attempt += 1) {
-        if (idFromUrl(await currentUrlOf(page)) === id) return;
-        await page.wait(0.5);
-    }
-}
 
 /** Follow a v.douyin.com short link in the browser and read the landed id. */
 async function resolveShortLink(page, shortUrl) {
@@ -634,20 +684,31 @@ cli({
         }
         const withReplies = kwargs['with-replies'] === true;
         const target = parseTarget(kwargs.target);
+        const timer = makeTimer();
+        timer.lap('参数解析完成');
 
         await requireDouyinSession(page);
+        timer.lap('会话 cookie 校验');
 
         let id = target.id;
         if (!id) id = await resolveShortLink(page, target.shortUrl);
         // THE fix: prove the tab is on a loaded douyin.com document BEFORE the
         // first fetch. On about:blank the absolute endpoint URL is cross-origin
         // and Chrome throws "Failed to fetch" — the exact bug this guards.
-        await ensureDouyinDomain(page, id, { deadline: domainDeadline });
-        await openVideoPage(page, id, domainDeadline);
-        // `goto` resolving is NOT the same as "the signing hook is installed":
-        // fire the first request before it lands and the server answers 200 + an
-        // empty body. Wait for the determinable signal instead of a fixed sleep.
-        await waitForSignReady(page);
+        //
+        // The returned `env` is the authoritative in-page probe of the document we
+        // are about to fetch from, so it is ALSO the answer to "is the signing hook
+        // installed?" — one probe, not two. When the guard had to navigate, its
+        // env is the post-navigation document, which is exactly the one we want.
+        const domain = await ensureDouyinDomain(page, id, { deadline: domainDeadline });
+        timer.lap('域守卫');
+        // No video-page navigation here on purpose: see the note where
+        // `openVideoPage` used to live (measured 6.8–7.2s of pure fixed cost).
+        // `domain.env` is the probe of the document we will fetch from, so the
+        // sign-ready check costs nothing when the hook is already installed and
+        // still polls (bounded) when it is not.
+        await waitForSignReady(page, SIGN_READY_TIMEOUT_MS, domain.env);
+        timer.lap('签名就绪');
 
         // One page, with the single retry each failure class deserves (see
         // fetchCommentPage): a valid `total:0 + comments:[]` is a real result and
@@ -662,25 +723,32 @@ cli({
         // a flaky detail endpoint (it can answer HTTP 403 under load) must not be
         // able to fail a run that produced real rows.
         const firstPage = await fetchPage(0);
+        timer.lap('第 1 页评论');
         const firstRows = Array.isArray(firstPage.rows) ? firstPage.rows : [];
         const firstEmpty = firstRows.length === 0 && Number(firstPage.tot) === 0;
 
-        let detail = null;
-        try {
-            detail = readPayload(await page.evaluate(buildAwemeProbeEvaluate(id)), '视频详情');
-        } catch (error) {
-            if (error instanceof AuthRequiredError) throw error;
-            detail = null;
-        }
-        const exists = detail ? detail.found === true : false;
+        // LAZY on purpose: the detail probe used to run on EVERY read (measured
+        // 586–884ms and one extra signed request) while its only two consumers are
+        // "an empty list might not mean empty" and "no page reported a total".
+        // A normal read with rows answers both from the comment payload itself.
+        const probeDetail = async () => {
+            try {
+                return readPayload(await page.evaluate(buildAwemeProbeEvaluate(id)), '视频详情');
+            } catch (error) {
+                if (error instanceof AuthRequiredError) throw error;
+                return null;
+            }
+        };
         if (firstEmpty) {
+            const detail = await probeDetail();
+            timer.lap('视频详情探测（空列表时确认视频存在）');
             if (!detail) {
                 throw new CommandExecutionError(
                     `抖音评论列表返回 0 条，但 detail 接口失败，无法确认视频 ${id} 是否存在——不能把「读失败」当成「0 条评论」`,
                     '稍后重试；若反复出现，检查浏览器里 www.douyin.com 是否被风控（403）',
                 );
             }
-            if (!exists) {
+            if (detail.found !== true) {
                 throw new EmptyResultError(
                     'douyin comments',
                     `视频 ${id} 不存在、已删除或无权访问（detail 接口没有返回 aweme_detail）`,
@@ -690,7 +758,6 @@ cli({
         // `desc` is no longer emitted: every key a row carries must be a declared
         // column (opencli's silent-column-drop check), and repeating the whole
         // video description on 200+ rows would be worse than dropping it.
-        const detailCount = exists ? (Number(detail.cmtCnt) || 0) : 0;
 
         const maxCollect = wantAll ? COMMENT_MAX_LIMIT : limit;
         const seen = new Set();
@@ -785,7 +852,15 @@ cli({
         // distinguishable from a failed read: failures throw (EmptyResultError=66
         // for a missing video, CommandExecutionError=1 for signing/API errors), and
         // only a read that genuinely succeeded can reach this empty array.
-        const total = listTotal > 0 ? listTotal : detailCount;
+        // `total` prefers what the comment endpoint itself reported. The detail
+        // probe is only consulted for the corner case where no page carried a
+        // `tot` at all — it must not be requested on the normal path (see above).
+        let total = listTotal;
+        if (total <= 0 && collected.length > 0) {
+            const detail = await probeDetail();
+            timer.lap('视频详情探测（无 total 时兜底）');
+            if (detail && detail.found === true) total = Number(detail.cmtCnt) || 0;
+        }
         // An early stop is not a truncation: the caller asked for "everything newer
         // than this cid" and got exactly that, so has_more (documented as "the list
         // is incomplete because of a cap or a throttle") stays false. `stopped_at_known`
@@ -816,6 +891,7 @@ export const __test__ = {
     idFromUrl,
     isDouyinHost,
     isPageReady,
+    isSignReady,
     isUnsignedPayload,
     mapRow,
     parseTarget,

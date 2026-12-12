@@ -14,12 +14,13 @@
 | `opencli douyin messages <名\|index>` | 读某个会话最近 N 条 | `index,sender,text,kind` |
 | `opencli douyin group-announcements <群>` | 读群公告 | `index,publisher,time,text,truncated` |
 | `opencli douyin group-members <群>` | 读群成员 | `index,name,role,user_id,total,truncated` |
-| `opencli douyin comments <视频ID\|链接>` | 读视频评论（分页翻完） | `index,cid,user,text,likes,replies,time,ip,pinned,author_digged,reply_preview,total,has_more` |
+| `opencli douyin comments <视频ID\|链接>` | 读视频评论（分页翻完，可在已知 cid 处早停） | `index,cid,user,text,likes,replies,time,ip,pinned,author_digged,reply_preview,total,has_more,stopped_at_known,scanned` |
 | `opencli douyin group-send <会话> <文本>` | 发一条纯文本（**write**，默认 dry-run） | `dry_run,sent,group,is_group,editor_found,button_found,button_enabled,editor_empty,chars,will_send,message_id,matched_position,text,elapsed_ms` |
 
 - 5 条只读命令全部 `access:read`；`group-send` 是唯一的 `access:write`，不带 `--confirm` 绝不输入、绝不点发送。
 - 只读命令的唯一副作用：**点开会话会把该会话标为已读**（平台行为，改不掉）。
 - 登录态用你 Chrome 里 `www.douyin.com` 的会话，不额外存密码。
+- **读评论不打开视频页**：评论接口只要求页面在 `douyin.com` 域且已加载，暖标签停在 `/chat` 就直接发请求，单条 **1.1~1.9s**（早期版本每次先导航视频页，光导航就 +6.7~7.2s；只有空白 / 异域标签才导航）。
 
 ## 30 秒上手
 
@@ -44,7 +45,9 @@ Index  Name      Last_message  Time   Unread  Type   Truncated
 pwsh tools\dy.ps1 unread            # 统一入口：inbox / unread / messages / notices / members / comments / digest / check / doctor，默认 table
 pwsh tools\dy.ps1 members -Json     # 加 -Json 出纯 JSON，给脚本吃
 pwsh tools\dy.ps1 comments 7717139893512926629 -Limit 20 -Json   # 读视频评论（-All 翻到底 / -WithReplies 带子回复预览）
-node tools\digest.mjs               # 每日摘要：未读 + 公告 + 新评论（参数见 docs/USAGE.md §9）
+node tools\digest.mjs               # 每日摘要：未读 + 公告 + 新评论，默认查最近 3 个作品，--comment-videos all 覆盖全部（参数见 docs/USAGE.md §9）
+node tools\archive.mjs sync         # 评论存档到 tools\.archive\（按 cid 去重），之后 query / stats 离线查
+node tools\bench.mjs run            # 性能基线：9 条只读用例串行跑，写 tools\bench-baseline.json
 ```
 
 **第一次跑会慢**：没有暖标签时要付一次 `/chat` 冷导航，实测 **7~40s**，属正常；跑第二条起才是 3~8s。走 `tools\dy.ps1` 时撞上冷启动会**自动重试 1 次**（stderr 打一行 `[dy] 冷启动未在预算内就绪…`），所以通常你不用管；直接调 `opencli douyin` 则没有这层兜底，失败了再跑一次即可。
@@ -65,7 +68,7 @@ node tools\digest.mjs               # 每日摘要：未读 + 公告 + 新评论
 | 读消息 | `opencli douyin messages <关键词\|index> [--limit N]` | `--limit` 默认 **20**，1~200 | `index,sender,text,kind` |
 | 群公告 | `opencli douyin group-announcements <关键词\|index> [--limit N]` | `--limit` 默认 **20**，1~200 | `index,publisher,time,text,truncated` |
 | 群成员 | `opencli douyin group-members <关键词\|index> [--limit N]` | `--limit` 默认 **50**，1~500 | `index,name,role,user_id,total,truncated` |
-| 视频评论 | `opencli douyin comments <视频ID\|链接\|短链> [--limit N] [--all] [--with-replies]` | `--limit` 默认 **50**，1~500；`--all` 翻到 `has_more=0` | `index,cid,user,text,likes,replies,time,ip,pinned,author_digged,reply_preview,total,has_more` |
+| 视频评论 | `opencli douyin comments <视频ID\|链接\|短链> [--limit N] [--all] [--stop-at-cid <cid>] [--with-replies]` | `--limit` 默认 **50**，1~500；`--all` 翻到 `has_more=0`；`--stop-at-cid` 早停（与 `--all` 互斥） | `index,cid,user,text,likes,replies,time,ip,pinned,author_digged,reply_preview,total,has_more,stopped_at_known,scanned` |
 | 群发消息 | `opencli douyin group-send <关键词\|index> "<文本>" [--confirm] [--replace-draft]` | 文本 1~500 字符；`--confirm` 才真发，默认 dry-run | `dry_run,sent,…`（见「现在能干什么」表） |
 
 公共开关：
@@ -84,7 +87,7 @@ opencli-douyin-im/
 ├─ src/douyin/   # 适配器源码：im.js（共享 helper）+ 6 条命令各一个文件
 ├─ scripts/      # install.ps1 铺进覆盖层、verify.ps1 串行验收、uninstall.ps1 只删这 7 个、sync-back.ps1 把装好的版本拉回仓库
 ├─ wip/          # 未启用的适配器（comment-reply.js）与未启用原因
-├─ tools/        # dy.ps1（统一入口）、digest.mjs（每日摘要）等，不参与安装
+├─ tools/        # dy.ps1（统一入口）、digest.mjs（摘要）、archive.mjs（评论存档检索）、bench.mjs（性能基线）等，不参与安装
 ├─ docs/         # 用户手册、技术底稿、调研与评审原稿
 ├─ package.json  # npm scripts：install / uninstall / verify
 ├─ README.md
@@ -111,6 +114,8 @@ opencli-douyin-im/
 14. **子回复读不全**：只有平台内联的 1~3 条预览，专门的子回复接口返回空 body。
 15. **偶发 `exit 1`「返回空 body（HTTP 200）」**：签名 hook 未就绪；命令内已等待 + 重试 1 次，两次仍失败如实报错（不把空数据当「没有评论」）。
 16. **`videos` 的 `comment_count` 与 `comments` 的 `total` 会不一致**（缓存/删除），各自用即可，不要对账。
+17. **摘要的 state 有个非常规边界（未修）**：某作品的 key 存在、但 `seen_cids` 是空数组时（`hasBaseline` 只看 key 在不在，不看数组内容），本次读到的评论会全被判成新增。正常跑不会出现。
+18. **`-StopAtCid` 与 `-All` 互斥**：`tools\dy.ps1 comments` 也支持 `-StopAtCid <cid>`（等同裸命令的 `--stop-at-cid`），两者同时给会在 dy 层直接 exit 2，不会透传到底层报难懂的错误。
 
 ## 回滚 / 卸载
 
@@ -133,6 +138,8 @@ Remove-Item "$env:USERPROFILE\.opencli\clis\douyin\im.js","$env:USERPROFILE\.ope
 | 文档 | 内容 |
 |---|---|
 | [docs/USAGE.md](docs/USAGE.md) | 用户手册：速查表、列语义、退出码、故障排查 |
+| [docs/BENCH.md](docs/BENCH.md) | 性能基准工具 `tools/bench.mjs` 的用法、基线读数与判读规则 |
+| [docs/ARCHIVE.md](docs/ARCHIVE.md) | 评论本地存档与检索 `tools/archive.mjs`（存档格式、query/stats） |
 | [docs/DOM-NOTES.md](docs/DOM-NOTES.md) | 技术底稿：选择器、fiber 取 uid、去重链、时间预算（可复现事实 + 实测/未验证标记） |
 | [docs/reviews/A-local-adapter.md](docs/reviews/A-local-adapter.md) | 本机 opencli·douyin 私信/群消息能力审计 |
 | [docs/reviews/B-upstream-tooling.md](docs/reviews/B-upstream-tooling.md) | 上游版本与社区工具调研 |

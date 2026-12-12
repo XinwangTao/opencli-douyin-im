@@ -53,7 +53,7 @@ dy - 抖音只读命令的统一入口（底层是 opencli douyin 的 5 条只�
   dy messages <群或人> [-Limit N] [-Json]     读某个会话最近的消息（默认 20 条）
   dy notices  <群> [-Limit N] [-Json]         读群公告（= group-announcements）
   dy members  <群> [-Limit N] [-Json]         读群成员（= group-members，含 user_id/total/truncated）
-  dy comments <视频id或URL> [-Limit N] [-All] [-WithReplies] [-Json]
+  dy comments <视频id或URL> [-Limit N] [-All|-StopAtCid <cid>] [-WithReplies] [-Json]
                                               读视频评论（= comments，默认 50 条）
   dy digest   [-Top N] [-Out 路径]            生成每日摘要 Markdown（tools\digest.mjs）
   dy check    [-Group 名称]                   跑 scripts\verify.ps1 验收
@@ -67,6 +67,8 @@ dy - 抖音只读命令的统一入口（底层是 opencli douyin 的 5 条只�
   -Json       输出 JSON 本体（等价 -f json）。已剥掉 "Update available" 等尾巴，
               可直接 | ConvertFrom-Json
   -All        comments：翻页到底（仍受 500 条上限保护）
+  -StopAtCid <cid> comments：早停——翻到该 cid 立即停（不返回它，也不返回更早的），
+             返回的是「比它新的」增量（= opencli 的 --stop-at-cid）；与 -All 互斥
   -WithReplies comments：附带平台内联的子回复预览（reply_preview）
   -f FMT      输出格式：table(默认) / json / csv / md / yaml / plain
   -Top N      digest 最多列多少条未读（默认 5）
@@ -93,11 +95,12 @@ dy - 抖音只读命令的统一入口（底层是 opencli douyin 的 5 条只�
   dy members 示例群 --json | ConvertFrom-Json
   dy comments 7717139893512926629 -Limit 3
   dy comments 7717139893512926629 -All -WithReplies -Json | ConvertFrom-Json
+  dy comments 7717139893512926629 -Limit 20 -StopAtCid 7718302738086101770 -Json
   dy digest --top 10 --out digest.md
   dy check
 
 退出码:
-  0 成功 / 2 参数错（含“该会话不是群”、视频 ID 解析不了）/ 66 空结果
+  0 成功 / 2 参数错（含“该会话不是群”、视频 ID 解析不了、-All 与 -StopAtCid 同给）/ 66 空结果
   （unread 时视为“没有未读”并返回 0；comments 时视为“视频不存在/读失败”，
   按错误处理并透传 66；comments 读到 0 条评论是 exit 0 的空数组）
   / 77 未登录 / 75 超时 / 其它原样透传 opencli
@@ -464,6 +467,7 @@ $wantHelp   = $false
 $unreadFlag = $false
 $allFlag    = $false
 $repliesFlag = $false
+$stopAtCid  = $null
 
 $i = 0
 while ($i -lt $argv.Count) {
@@ -533,6 +537,12 @@ while ($i -lt $argv.Count) {
     elseif ($low -in @('-withreplies', '--withreplies', '--with-replies')) {
         $repliesFlag = $true
         $i++
+        continue
+    }
+    elseif ($low -in @('-stopatcid', '--stopatcid', '-stop-at-cid', '--stop-at-cid')) {
+        if (-not $next) { Write-DyError '缺少 -StopAtCid 的取值（已知 cid）'; exit 2 }
+        $stopAtCid = $next
+        $i += 2
         continue
     }
 
@@ -614,7 +624,7 @@ if ($isData) {
 
     if ($sub -ne 'inbox' -and [string]::IsNullOrWhiteSpace($target)) {
         if ($sub -eq 'comments') {
-            Write-DyError '缺少 <视频id或URL>。用法：dy comments <视频ID|视频链接|v.douyin.com 短链> [-Limit N] [-All] [-WithReplies] [-Json]'
+            Write-DyError '缺少 <视频id或URL>。用法：dy comments <视频ID|视频链接|v.douyin.com 短链> [-Limit N] [-All|-StopAtCid <cid>] [-WithReplies] [-Json]'
         }
         else {
             Write-DyError "缺少 <群或人>。用法：dy $verb <群名子串|index> [-Limit N] [-Json]"
@@ -622,11 +632,18 @@ if ($isData) {
         exit 2
     }
 
-    # -All / -WithReplies are comments-only flags; refusing them elsewhere is better
-    # than silently dropping them (they used to fall through to opencli as unknown).
+    # -All / -WithReplies / -StopAtCid are comments-only flags; refusing them elsewhere is
+    # better than silently dropping them (they used to fall through to opencli as unknown).
     if ($sub -ne 'comments') {
         if ($allFlag) { Write-DyError '-All 只对 comments 有效'; exit 2 }
         if ($repliesFlag) { Write-DyError '-WithReplies 只对 comments 有效'; exit 2 }
+        if ($stopAtCid) { Write-DyError '-StopAtCid 只对 comments 有效'; exit 2 }
+    }
+    # The CLI rejects this pair too, but only after a warm-tab round trip and with a
+    # message about --all/--stop-at-cid; failing here is faster and names the dy flags.
+    if ($sub -eq 'comments' -and $allFlag -and $stopAtCid) {
+        Write-DyError '-All 与 -StopAtCid 不能同时用：-All 是「翻到底」全量读，-StopAtCid 是「翻到该 cid 就停」增量读。要全量去掉 -StopAtCid；要增量去掉 -All'
+        exit 2
     }
 
     $opencli = Get-DyOpencliCommand
@@ -646,6 +663,7 @@ if ($isData) {
     if ($isUnread) { $fullArgs.Add('--unread') }
     if ($sub -eq 'comments') {
         if ($allFlag) { $fullArgs.Add('--all') }
+        if ($stopAtCid) { $fullArgs.Add('--stop-at-cid'); $fullArgs.Add([string]$stopAtCid) }
         if ($repliesFlag) { $fullArgs.Add('--with-replies') }
     }
     foreach ($e in $extra) { $fullArgs.Add($e) }
