@@ -2073,3 +2073,591 @@ export function buildSendMessageFlowEvaluate(name, text, rowIndex = -1, budgetMs
     })()
   `;
 }
+
+// ── Video comments (read-only) ───────────────────────────────────────────────
+// The comment list endpoint is signed by the page's own mssdk hook (`msToken` /
+// `a_bogus`), so every request MUST be issued from inside a logged-in
+// www.douyin.com page through `page.evaluate`'s `fetch`. A request that does not
+// go through that hook answers HTTP 200 with an EMPTY body, which reads exactly
+// like "this video has no comments" — so an empty body is always an error here.
+export const COMMENT_DEFAULT_LIMIT = 50;
+export const COMMENT_MAX_LIMIT = 500;
+export const COMMENT_PAGE_SIZE = 50;
+export const COMMENT_MAX_PAGES = 50;
+export const COMMENT_PAGE_GAP_MS = 200;
+export const COMMENT_BUDGET_MS = 45000;
+export const COMMENT_SIGN_HINT = '签名未补齐，确认页面已登录且停在 douyin.com 域内';
+export const DOUYIN_WEB_ORIGIN = 'https://www.douyin.com';
+export const COMMENT_LIST_PATH = '/aweme/v1/web/comment/list/';
+export const AWEME_DETAIL_PATH = '/aweme/v1/web/aweme/detail/';
+
+export function buildDouyinVideoUrl(awemeId) {
+    return `${DOUYIN_WEB_ORIGIN}/video/${awemeId}`;
+}
+
+export function buildCommentListUrl(awemeId, cursor, count) {
+    const params = new URLSearchParams({
+        aweme_id: String(awemeId),
+        count: String(count),
+        cursor: String(cursor),
+        aid: '6383',
+    });
+    return `${DOUYIN_WEB_ORIGIN}${COMMENT_LIST_PATH}?${params.toString()}`;
+}
+
+export function buildAwemeDetailUrl(awemeId) {
+    const params = new URLSearchParams({ aweme_id: String(awemeId), aid: '6383' });
+    return `${DOUYIN_WEB_ORIGIN}${AWEME_DETAIL_PATH}?${params.toString()}`;
+}
+
+/**
+ * In-page fetch wrapper shared by both endpoints.
+ *
+ * Returns the HTTP status and the body length so the caller can tell an empty
+ * body (unsigned request) apart from a real JSON answer, and never lets a
+ * thrown fetch escape as an untyped rejection.
+ */
+function inPageFetchSnippet(url, timeoutMs) {
+    const timeout = Number(timeoutMs) > 0 ? Number(timeoutMs) : 15000;
+    return `
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), ${timeout});
+      let res;
+      let text;
+      try {
+        res = await fetch(${JSON.stringify(url)}, {
+          method: 'GET',
+          credentials: 'include',
+          headers: { referer: 'https://www.douyin.com/' },
+          signal: controller.signal,
+        });
+        text = await res.text();
+      } catch (error) {
+        clearTimeout(timer);
+        return { ok: false, st: 0, ln: 0, head: '', err: String(error && error.message || error) };
+      }
+      clearTimeout(timer);
+      const base = { ok: res.ok, st: res.status, ln: text.length, head: text.slice(0, 200) };
+      if (!text.trim()) return base;`;
+}
+
+/**
+ * One comments page. The payload is trimmed in the page so a 50-comment page
+ * does not ship its full avatar/URL blob across the bridge; the key names here
+ * are deliberately NOT output column names, so the delivered rows are built in
+ * Node where the column contract lives.
+ */
+export function buildCommentPageEvaluate(awemeId, cursor, count, timeoutMs = 15000) {
+    const url = buildCommentListUrl(awemeId, cursor, count);
+    return `(async () => {${inPageFetchSnippet(url, timeoutMs)}
+      let data;
+      try { data = JSON.parse(text); } catch (error) {
+        return Object.assign(base, { bad: true, msg: String(error && error.message || error) });
+      }
+      const list = Array.isArray(data.comments) ? data.comments : [];
+      const rows = list.map((c) => {
+        const subs = Array.isArray(c.reply_comment) ? c.reply_comment : [];
+        return {
+          id: String(c.cid || ''),
+          txt: String(c.text || ''),
+          at: Number(c.create_time) || 0,
+          nLike: Number(c.digg_count) || 0,
+          nReply: Number(c.reply_comment_total) || 0,
+          ipLbl: String(c.ip_label || ''),
+          aDigged: c.is_author_digged === true,
+          stick: Number(c.stick_position) || 0,
+          nick: String((c.user && c.user.nickname) || ''),
+          subs: subs.map((s) => ({
+            nick: String((s && s.user && s.user.nickname) || ''),
+            txt: String((s && s.text) || ''),
+          })),
+        };
+      });
+      return Object.assign(base, {
+        code: Number(data.status_code),
+        msg: String(data.status_msg || ''),
+        tot: Number(data.total) || 0,
+        cur: Number(data.cursor) || 0,
+        more: data.has_more,
+        n: rows.length,
+        rows,
+      });
+    })()`;
+}
+
+/**
+ * Video existence + description probe.
+ *
+ * The comments endpoint answers `status_code: 0, total: 0, comments: null` for
+ * BOTH "this video has no comments" and "this id does not exist", so existence
+ * has to be settled through the detail endpoint before an empty list is reported
+ * as a legitimate result.
+ */
+export function buildAwemeProbeEvaluate(awemeId, timeoutMs = 15000) {
+    const url = buildAwemeDetailUrl(awemeId);
+    return `(async () => {${inPageFetchSnippet(url, timeoutMs)}
+      let data;
+      try { data = JSON.parse(text); } catch (error) {
+        return Object.assign(base, { bad: true, msg: String(error && error.message || error) });
+      }
+      const d = data && data.aweme_detail;
+      const stats = (d && d.statistics) || {};
+      return Object.assign(base, {
+        code: Number(data.status_code),
+        msg: String(data.status_msg || ''),
+        found: !!(d && d.aweme_id),
+        idv: String((d && d.aweme_id) || ''),
+        desc: String((d && d.desc) || ''),
+        cmtCnt: Number(stats.comment_count) || 0,
+      });
+    })()`;
+}
+
+// ── Comment reply (write) ────────────────────────────────────────────────────
+// Measured on douyin.com/note/7717139893512926629 (2026-12). The comment box is a
+// Draft.js contenteditable — NOT the Slate editor group-send writes to — and the
+// two accept text completely differently:
+//   1. document.execCommand('insertText') does reach Draft's model, but on this
+//      build Chrome also performs its own native insert, so ONE call can land the
+//      text twice ("PROBE-A1PROBE-A1"). The desync is worse than the duplicate: a
+//      later execCommand('delete') returns false and does nothing, and the whole
+//      note/detail subtree unmounts seconds later.
+//   2. A synthetic 'beforeinput' InputEvent is ignored (no insert, not prevented).
+//   3. A synthetic 'paste' ClipboardEvent is preventDefault'ed but inserts nothing.
+//   4. page.insertText() — CDP Input.insertText — inserts exactly one copy and
+//      leaves the model consistent. It is the only accepted way to type here.
+// So: type through page.insertText only, read the box back, and refuse to click
+// submit unless the text matches EXACTLY (a duplicate is a send of wrong text).
+export const COMMENT_EDITOR_SELECTOR = 'div.public-DraftEditor-content[contenteditable="true"]';
+export const COMMENT_INPUT_CONTAINER_SELECTOR = '[class*="comment-input-container"]';
+export const COMMENT_CHIP_SELECTOR = 'div.YpWMCop5';
+export const COMMENT_SEND_SELECTOR = 'div.oWdMk9B9 span.wchsYBpK';
+export const COMMENT_SEND_ANY_SELECTOR = '[class*="commentInput-right-ct"] span.wchsYBpK';
+export const COMMENT_LIST_SELECTOR = '[data-e2e="comment-list"]';
+export const COMMENT_ITEM_SELECTOR = '[data-e2e="comment-item"]';
+export const COMMENT_ICON_SELECTOR = '[data-e2e="feed-comment-icon"]';
+export const COMMENT_REPLY_BUTTON_SELECTOR = 'div.LJU9cDNW';
+export const COMMENT_REPLY_INNER_SELECTOR = 'div.tFq3uJx3';
+export const COMMENT_NICK_SELECTOR = 'a.ALink-a';
+export const COMMENT_BODY_SELECTOR = 'div.FduGc_lz';
+export const COMMENT_REPLY_BOX_SELECTOR = 'div.replyContainer';
+/**
+ * The only "this button can be pressed" marker. There is no disabled attribute in
+ * either state: empty = display:none + 0x0 + class exactly "wchsYBpK"; non-empty =
+ * display:block + 36x36 + an extra class ("wchsYBpK jfGCpJo0").
+ */
+export const COMMENT_SEND_ENABLED_CLASS = 'jfGCpJo0';
+export const COMMENT_MAX_TEXT = 500;
+export const COMMENT_WAIT_MS = 2000;
+export const COMMENT_EDITOR_WAIT_MS = 2500;
+export const COMMENT_VERIFY_MS = 8000;
+export const COMMENT_VERIFY_POLL_MS = 300;
+export const COMMENT_RATE_LIMIT_RE = /评论过于频繁|操作过于频繁|说话太快|稍后再试|发送失败/;
+
+/** Text as it must be compared: no zero-width padding, whitespace folded. */
+export function normalizeCommentText(value) {
+    return String(value == null ? '' : value)
+        .replace(/[\u200b\u200c\u200d\ufeff]/g, '')
+        .replace(/\s+/g, ' ')
+        .trim();
+}
+
+/** Validate the reply text once, before the browser is touched at all. */
+export function normalizeCommentReplyText(value) {
+    const text = typeof value === 'string' ? value : String(value ?? '');
+    if (!normalizeCommentText(text)) {
+        throw new ArgumentError('douyin comment-reply requires a non-empty reply text');
+    }
+    if (text.length > COMMENT_MAX_TEXT) {
+        throw new ArgumentError(
+            `douyin comment-reply text is ${text.length} chars, over the ${COMMENT_MAX_TEXT} limit`,
+        );
+    }
+    // A newline is silently truncated to the first line by the argv path, so a
+    // multi-line reply would be sent as a different message than the caller wrote.
+    if (/[\r\n]/.test(text)) {
+        throw new ArgumentError('douyin comment-reply text must be a single line (no CR/LF)');
+    }
+    return text;
+}
+
+/** Accept a bare aweme id or a douyin video/note URL; reject everything else. */
+export function resolveAwemeId(value) {
+    const raw = String(value == null ? '' : value).trim();
+    if (/^\d{6,25}$/.test(raw)) return raw;
+    const m = raw.match(/(?:\/video\/|\/note\/|\/share\/video\/|\/share\/note\/)(\d{6,25})/);
+    if (m) return m[1];
+    throw new ArgumentError(
+        `douyin comment-reply could not read an aweme id from "${raw}" - pass the numeric id or a douyin /video/<id> or /note/<id> URL`,
+    );
+}
+
+export function normalizeCid(value) {
+    const raw = String(value == null ? '' : value).trim();
+    if (!/^\d{6,25}$/.test(raw)) {
+        throw new ArgumentError(
+            `douyin comment-reply needs a numeric cid (got "${raw}") - take the cid column from "opencli douyin comments"`,
+        );
+    }
+    return raw;
+}
+
+/** Shared in-page snippets: visibility, 7-event pointer click, text normalizer. */
+function commentProbeSnippet() {
+    return `
+      const norm = (s) => String(s == null ? '' : s).replace(/[\\u200b\\u200c\\u200d\\ufeff]/g, '').replace(/\\s+/g, ' ').trim();
+      const sleep = (ms) => new Promise((ok) => setTimeout(ok, ms));
+      const vis = (el) => !!el && el.getBoundingClientRect().width > 0;
+      const box = (el) => { const r = el.getBoundingClientRect(); return { x: Math.round(r.x), y: Math.round(r.y), w: Math.round(r.width), h: Math.round(r.height) }; };
+      const fire = (el) => {
+        if (!el) return false;
+        const r = el.getBoundingClientRect();
+        const init = { bubbles: true, cancelable: true, composed: true, view: window, button: 0, buttons: 1,
+          clientX: Math.round(r.x + r.width / 2), clientY: Math.round(r.y + r.height / 2) };
+        const types = ['pointerover', 'pointerenter', 'pointerdown', 'mousedown', 'pointerup', 'mouseup', 'click'];
+        for (const type of types) {
+          const ev = type.indexOf('pointer') === 0 ? new PointerEvent(type, init) : new MouseEvent(type, init);
+          el.dispatchEvent(ev);
+        }
+        return true;
+      };`;
+}
+
+/**
+ * Resolve one cid through the comments endpoint: the DOM carries no cid at all,
+ * so the caller's cid has to be turned into (nickname, text) before any element
+ * can be matched. Sub-reply cids are looked for inside reply_comment previews.
+ */
+export function buildCommentTargetResolveEvaluate(awemeId, cid, options = {}) {
+    const maxPages = Math.max(1, Math.min(COMMENT_MAX_PAGES, Number(options.maxPages) || 10));
+    const timeoutMs = Math.max(3000, Number(options.timeoutMs) || 15000);
+    return `(async () => {${commentProbeSnippet()}
+      const want = ${JSON.stringify(String(cid))};
+      const aweme = ${JSON.stringify(String(awemeId))};
+      const maxPages = ${maxPages};
+      const until = Date.now() + ${timeoutMs};
+      let cursor = 0;
+      let page = 0;
+      let total = null;
+      let scanned = 0;
+      let bad = 0;
+      let lastCode = null;
+      while (page < maxPages && Date.now() < until) {
+        page += 1;
+        let text = '';
+        try {
+          const res = await fetch('/aweme/v1/web/comment/list/?aweme_id=' + encodeURIComponent(aweme)
+            + '&count=${COMMENT_PAGE_SIZE}&cursor=' + cursor + '&aid=6383',
+            { credentials: 'include', headers: { referer: 'https://www.douyin.com/' } });
+          text = await res.text();
+        } catch (error) {
+          return { ok: false, reason: 'fetch-threw', msg: String((error && error.message) || error) };
+        }
+        // The page's own mssdk hook signs these calls; an empty body or a non-zero
+        // status is a SIGNATURE failure, never "this video has no comments".
+        if (!text) {
+          bad += 1;
+          if (bad >= 2) return { ok: false, reason: 'signed-fetch-failed' };
+          await sleep(200);
+          continue;
+        }
+        let data;
+        try { data = JSON.parse(text); } catch (error) {
+          bad += 1;
+          if (bad >= 2) return { ok: false, reason: 'bad-json' };
+          await sleep(200);
+          continue;
+        }
+        lastCode = Number(data.status_code);
+        if (lastCode !== 0) {
+          bad += 1;
+          if (bad >= 2) return { ok: false, reason: 'status-code', code: lastCode, msg: String(data.status_msg || '') };
+          await sleep(200);
+          continue;
+        }
+        total = data.total == null ? total : Number(data.total);
+        const list = Array.isArray(data.comments) ? data.comments : [];
+        for (const c of list) {
+          scanned += 1;
+          const parentCid = String(c.cid || '');
+          if (parentCid === want) {
+            return { ok: true, found: true, is_sub: false, cid: parentCid, text: String(c.text || ''),
+              norm: norm(c.text), nick: String((c.user && c.user.nickname) || ''), parent_cid: '', parent_nick: '', page, total };
+          }
+          const subs = Array.isArray(c.reply_comment) ? c.reply_comment : [];
+          for (const s of subs) {
+            if (String((s && s.cid) || '') !== want) continue;
+            return { ok: true, found: true, is_sub: true, cid: want, text: String(s.text || ''),
+              norm: norm(s.text), nick: String((s.user && s.user.nickname) || ''),
+              parent_cid: parentCid, parent_nick: String((c.user && c.user.nickname) || ''), page, total };
+          }
+        }
+        if (!data.has_more) break;
+        const next = Number(data.cursor);
+        if (!Number.isFinite(next) || next === cursor) break;
+        cursor = next;
+        await sleep(${COMMENT_PAGE_GAP_MS});
+      }
+      return { ok: true, found: false, scanned, pages: page, total, last_code: lastCode };
+    })()`;
+}
+
+/** Open the comment panel (synthetic click is enough for this one control). */
+export function buildCommentOpenPanelEvaluate(waitMs = 1600) {
+    return `(async () => {${commentProbeSnippet()}
+      let lists = [...document.querySelectorAll('${COMMENT_LIST_SELECTOR}')].filter(vis);
+      let clicked = false;
+      if (!lists.length) {
+        const icon = document.querySelector('${COMMENT_ICON_SELECTOR}');
+        if (icon) {
+          clicked = fire(icon);
+          for (let i = 0; i < 14; i += 1) {
+            await sleep(150);
+            lists = [...document.querySelectorAll('${COMMENT_LIST_SELECTOR}')].filter(vis);
+            if (lists.length) break;
+          }
+        }
+      }
+      return { ok: lists.length > 0, lists: lists.length, clicked,
+        items: document.querySelectorAll('${COMMENT_ITEM_SELECTOR}').length,
+        body_head: norm(document.body.innerText).slice(0, 80) };
+    })()`;
+}
+
+/**
+ * Locate the target comment in the DOM and mark it. There is no cid on the node,
+ * so the match is nickname + body, and a sub-reply target is restricted to items
+ * inside a .replyContainer (the same text can exist at both levels).
+ */
+export function buildCommentLocateEvaluate(nick, text, isSub) {
+    return `(() => {${commentProbeSnippet()}
+      const wantNick = norm(${JSON.stringify(String(nick || ''))});
+      const wantText = norm(${JSON.stringify(String(text || ''))});
+      const wantSub = ${isSub === true ? 'true' : 'false'};
+      const items = [...document.querySelectorAll('${COMMENT_ITEM_SELECTOR}')].filter(vis);
+      const rows = items.map((el) => {
+        const anchor = el.querySelector('${COMMENT_NICK_SELECTOR}');
+        const bodyEl = el.querySelector('${COMMENT_BODY_SELECTOR}');
+        return { el, nick: norm(anchor && anchor.textContent), body: norm(bodyEl && bodyEl.textContent),
+          sub: !!el.closest('${COMMENT_REPLY_BOX_SELECTOR}') };
+      });
+      const textHits = rows.filter((r) => r.body === wantText);
+      const pool = textHits.length ? textHits : rows.filter((r) => wantText && r.body.indexOf(wantText) >= 0);
+      if (!pool.length) {
+        return { ok: false, reason: 'comment-not-in-dom', items: items.length, want_text: wantText, want_nick: wantNick };
+      }
+      const level = pool.filter((r) => r.sub === wantSub);
+      const finalists = level.length ? level : pool;
+      const nickHits = wantNick ? finalists.filter((r) => r.nick === wantNick) : finalists;
+      const chosen = (nickHits.length ? nickHits : finalists)[0];
+      const replyButton = chosen.el.querySelector('${COMMENT_REPLY_BUTTON_SELECTOR}');
+      if (!replyButton) {
+        return { ok: false, reason: 'reply-button-missing', items: items.length };
+      }
+      chosen.el.setAttribute('data-cr-target', '1');
+      replyButton.setAttribute('data-cr-reply', '1');
+      const inner = replyButton.querySelector('${COMMENT_REPLY_INNER_SELECTOR}') || replyButton;
+      inner.setAttribute('data-cr-reply-inner', '1');
+      const replyBox = chosen.el.querySelector('${COMMENT_REPLY_BOX_SELECTOR}');
+      return { ok: true, marked: true, nick: chosen.nick, body: chosen.body, matched_exactly: chosen.body === wantText,
+        nick_matched: wantNick ? chosen.nick === wantNick : null, in_reply: chosen.sub,
+        reply_count: replyBox ? replyBox.querySelectorAll('${COMMENT_ITEM_SELECTOR}').length : 0,
+        total_items: items.length, rect: box(inner) };
+    })()`;
+}
+
+/** One read of everything the reply flow needs: chip, editor, send button, counts. */
+export function buildCommentReplyStateEvaluate() {
+    return `(() => {${commentProbeSnippet()}
+      const container = document.querySelector('${COMMENT_INPUT_CONTAINER_SELECTOR}');
+      const chip = container ? container.querySelector('${COMMENT_CHIP_SELECTOR}') : null;
+      const editor = document.querySelector('${COMMENT_EDITOR_SELECTOR}');
+      const btn = document.querySelector('${COMMENT_SEND_SELECTOR}') || document.querySelector('${COMMENT_SEND_ANY_SELECTOR}');
+      const editable = editor ? editor.textContent : null;
+      const target = document.querySelector('[data-cr-target="1"]');
+      const replyBox = target ? target.querySelector('${COMMENT_REPLY_BOX_SELECTOR}') : null;
+      let button = { found: false };
+      if (btn) {
+        const cs = getComputedStyle(btn);
+        const r = btn.getBoundingClientRect();
+        button = {
+          found: true,
+          display: cs.display,
+          visibility: cs.visibility,
+          opacity: cs.opacity,
+          pointer_events: cs.pointerEvents,
+          w: Math.round(r.width),
+          h: Math.round(r.height),
+          cls: String(btn.className),
+          enabled_class: String(btn.className).indexOf('${COMMENT_SEND_ENABLED_CLASS}') >= 0,
+          aria_disabled: btn.getAttribute('aria-disabled'),
+          disabled_attr: btn.hasAttribute('disabled'),
+          // Mirrors the one rule the page itself uses to mean "pressable".
+          usable: cs.display !== 'none' && r.width > 0,
+          rect: box(btn),
+        };
+      }
+      const placeholder = document.querySelector('div._x9Gwl7G');
+      return {
+        ok: true,
+        chip: chip ? { found: true, text: norm(chip.textContent) } : { found: false, text: '' },
+        editor: editor ? { found: true, text: editable, norm: norm(editable), len: (editable || '').length,
+          empty: norm(editable) === '', rect: box(editor) } : { found: false },
+        button,
+        placeholder: placeholder ? box(placeholder) : null,
+        target: { found: !!target, reply_count: replyBox ? replyBox.querySelectorAll('${COMMENT_ITEM_SELECTOR}').length : 0 },
+        total_items: document.querySelectorAll('${COMMENT_ITEM_SELECTOR}').length,
+        rate_limited: ${COMMENT_RATE_LIMIT_RE}.test(document.body.innerText),
+        body_head: norm(document.body.innerText).slice(0, 80),
+      };
+    })()`;
+}
+
+/**
+ * Fallback only: type via execCommand. Measured to duplicate on this Draft build,
+ * so the caller verifies and refuses; it exists so a runtime without
+ * page.insertText still fails with a real diagnosis instead of "cannot type".
+ */
+export function buildCommentInsertFallbackEvaluate(text) {
+    return `(() => {${commentProbeSnippet()}
+      const editor = document.querySelector('${COMMENT_EDITOR_SELECTOR}');
+      if (!editor) return { ok: false, reason: 'no-editor' };
+      const want = ${JSON.stringify(String(text))};
+      editor.focus();
+      const sel = window.getSelection();
+      const range = document.createRange();
+      range.selectNodeContents(editor);
+      range.collapse(false);
+      sel.removeAllRanges();
+      sel.addRange(range);
+      let exec = false;
+      try { exec = document.execCommand('insertText', false, want); } catch (error) { exec = false; }
+      const read = editor.textContent || '';
+      return { ok: true, exec, text: read, norm: norm(read), exact: norm(read) === norm(want), len: read.length };
+    })()`;
+}
+
+/** Clear whatever is in the box and prove it empty. Never clicks send. */
+export function buildCommentClearDraftEvaluate() {
+    return `(() => {${commentProbeSnippet()}
+      const editor = document.querySelector('${COMMENT_EDITOR_SELECTOR}');
+      if (!editor) return { ok: true, editor: false, text: '', norm: '', empty: true };
+      editor.focus();
+      try { document.execCommand('selectAll'); document.execCommand('delete'); } catch (error) { /* read back below */ }
+      const read = editor.textContent || '';
+      return { ok: true, editor: true, text: read, norm: norm(read), empty: norm(read) === '' };
+    })()`;
+}
+
+/** Mark the send control so a trusted click can target it (and report its rect). */
+export function buildCommentMarkSendEvaluate() {
+    return `(() => {${commentProbeSnippet()}
+      const btn = document.querySelector('${COMMENT_SEND_SELECTOR}') || document.querySelector('${COMMENT_SEND_ANY_SELECTOR}');
+      if (!btn) return { ok: false, reason: 'send-missing' };
+      btn.setAttribute('data-cr-send', '1');
+      const inner = btn.querySelector('svg') || btn;
+      inner.setAttribute('data-cr-send-inner', '1');
+      const r = btn.getBoundingClientRect();
+      return { ok: true, cls: String(btn.className), display: getComputedStyle(btn).display,
+        usable: getComputedStyle(btn).display !== 'none' && r.width > 0, rect: box(btn) };
+    })()`;
+}
+
+/** Mark the reply-chip close control (trusted clicks only - it ignores synthetic). */
+export function buildCommentMarkChipCloseEvaluate() {
+    return `(() => {${commentProbeSnippet()}
+      const container = document.querySelector('${COMMENT_INPUT_CONTAINER_SELECTOR}');
+      const chip = container ? container.querySelector('${COMMENT_CHIP_SELECTOR}') : null;
+      if (!chip) return { ok: false, reason: 'no-chip' };
+      const svg = chip.querySelector('svg');
+      if (!svg) return { ok: false, reason: 'no-chip-close' };
+      svg.setAttribute('data-cr-chip-close', '1');
+      return { ok: true, chip_text: norm(chip.textContent), rect: box(svg) };
+    })()`;
+}
+
+/** New replies under the target's .replyContainer, matched by text. */
+export function buildCommentReplyVerifyEvaluate(expectedText, beforeCount) {
+    return `(() => {${commentProbeSnippet()}
+      const target = document.querySelector('[data-cr-target="1"]');
+      if (!target) return { ok: false, reason: 'target-lost', navigated: true };
+      const replyBox = target.querySelector('${COMMENT_REPLY_BOX_SELECTOR}');
+      const items = replyBox ? [...replyBox.querySelectorAll('${COMMENT_ITEM_SELECTOR}')] : [];
+      const want = norm(${JSON.stringify(String(expectedText))});
+      const texts = items.map((el) => {
+        const bodyEl = el.querySelector('${COMMENT_BODY_SELECTOR}');
+        return norm(bodyEl && bodyEl.textContent);
+      });
+      return { ok: true, count: items.length, before: ${Number(beforeCount) || 0},
+        grew: items.length > ${Number(beforeCount) || 0},
+        matched: texts.some((t) => t === want),
+        rate_limited: ${COMMENT_RATE_LIMIT_RE}.test(document.body.innerText),
+        heads: texts.slice(0, 3) };
+    })()`;
+}
+
+/**
+ * Locate the target comment, scrolling the (virtualised) comment list until it
+ * mounts. Measured: a 310-comment video mounts ~4-10 items at a time, so a target
+ * deep in the list is simply absent from the DOM until the list is scrolled.
+ * Scrolls forward from the current position, then gives up with the reason.
+ */
+export function buildCommentLocateScrollEvaluate(nick, text, isSub, options = {}) {
+    const steps = Math.max(0, Math.min(30, Number(options.steps) || 8));
+    const waitMs = Math.max(150, Number(options.waitMs) || 350);
+    return `(async () => {${commentProbeSnippet()}
+      const wantNick = norm(${JSON.stringify(String(nick || ''))});
+      const wantText = norm(${JSON.stringify(String(text || ''))});
+      const wantSub = ${isSub === true ? 'true' : 'false'};
+      const match = () => {
+        const items = [...document.querySelectorAll('${COMMENT_ITEM_SELECTOR}')].filter(vis);
+        const rows = items.map((el) => {
+          const anchor = el.querySelector('${COMMENT_NICK_SELECTOR}');
+          const bodyEl = el.querySelector('${COMMENT_BODY_SELECTOR}');
+          return { el, nick: norm(anchor && anchor.textContent), body: norm(bodyEl && bodyEl.textContent),
+            sub: !!el.closest('${COMMENT_REPLY_BOX_SELECTOR}') };
+        });
+        const textHits = rows.filter((r) => r.body === wantText);
+        const pool = textHits.length ? textHits : rows.filter((r) => wantText && r.body.indexOf(wantText) >= 0);
+        if (!pool.length) return { ok: false, reason: 'comment-not-in-dom', items: items.length };
+        const level = pool.filter((r) => r.sub === wantSub);
+        const finalists = level.length ? level : pool;
+        const nickHits = wantNick ? finalists.filter((r) => r.nick === wantNick) : finalists;
+        const chosen = (nickHits.length ? nickHits : finalists)[0];
+        const replyButton = chosen.el.querySelector('${COMMENT_REPLY_BUTTON_SELECTOR}');
+        if (!replyButton) return { ok: false, reason: 'reply-button-missing', items: items.length };
+        chosen.el.setAttribute('data-cr-target', '1');
+        replyButton.setAttribute('data-cr-reply', '1');
+        const inner = replyButton.querySelector('${COMMENT_REPLY_INNER_SELECTOR}') || replyButton;
+        inner.setAttribute('data-cr-reply-inner', '1');
+        chosen.el.scrollIntoView({ block: 'center' });
+        const replyBox = chosen.el.querySelector('${COMMENT_REPLY_BOX_SELECTOR}');
+        return { ok: true, marked: true, nick: chosen.nick, body: chosen.body,
+          matched_exactly: chosen.body === wantText,
+          nick_matched: wantNick ? chosen.nick === wantNick : null, in_reply: chosen.sub,
+          reply_count: replyBox ? replyBox.querySelectorAll('${COMMENT_ITEM_SELECTOR}').length : 0,
+          total_items: items.length, rect: box(inner) };
+      };
+      let result = match();
+      if (result.ok) return Object.assign(result, { scrolls: 0 });
+      const list = [...document.querySelectorAll('${COMMENT_LIST_SELECTOR}')].filter(vis)[0];
+      if (!list) return Object.assign(result, { scrolls: 0, reason: 'no-comment-list' });
+      // Start from the top so a previous attempt cannot hide the target above us.
+      list.scrollTop = 0;
+      await sleep(120);
+      result = match();
+      if (result.ok) return Object.assign(result, { scrolls: 0 });
+      let scrolls = 0;
+      const stepPx = Math.max(120, Math.round(list.clientHeight * 0.85));
+      while (scrolls < ${steps}) {
+        scrolls += 1;
+        list.scrollTop = list.scrollTop + stepPx;
+        await sleep(${waitMs});
+        result = match();
+        if (result.ok) return Object.assign(result, { scrolls });
+        if (list.scrollTop + list.clientHeight >= list.scrollHeight - 2) break;
+      }
+      return Object.assign(result, { scrolls, reached_end: list.scrollTop + list.clientHeight >= list.scrollHeight - 2,
+        mounted: document.querySelectorAll('${COMMENT_ITEM_SELECTOR}').length });
+    })()`;
+}
