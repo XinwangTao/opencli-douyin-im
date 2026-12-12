@@ -1,10 +1,30 @@
 # opencli-douyin-im
 
-**给 [opencli](https://www.npmjs.com/package/@jackwener/opencli) 用的抖音 IM 只读适配器**——把网页端的私信、群公告、群成员、视频评论变成可脚本化的 CLI 输出（表格 / JSON）。
+[![ci](https://github.com/XinwangTao/opencli-douyin-im/actions/workflows/ci.yml/badge.svg)](https://github.com/XinwangTao/opencli-douyin-im/actions/workflows/ci.yml) · MIT · 最后更新 2026-12-12
 
-`opencli` · `douyin` · `read-only` · `6 条命令` · `零运行时依赖` · `MIT`
+**给 [opencli](https://www.npmjs.com/package/@jackwener/opencli) 用的抖音 IM 只读适配器**——把网页端的私信、群公告、群成员、视频评论变成可脚本化的 CLI 输出（表格 / JSON）；零运行时依赖。
 
 6 条命令：5 条**只读** + 1 条**写**（`group-send` 群发/私信一条纯文本，默认 dry-run）。实现方式是**用户覆盖层**（`~/.opencli/clis/douyin/`）：npm 包 `@jackwener/opencli` 一个字节没改，删掉 7 个文件即恢复原状。只读命令全程只点开/滚动，**不发消息**。
+
+**快速导航**
+
+| 你想… | 从这开始 |
+|---|---|
+| 只想用起来 | [30 秒上手](#30-秒上手) |
+| 想懂原理 | [docs/DOM-NOTES.md](docs/DOM-NOTES.md) |
+| 遇到问题 | [故障排查](docs/USAGE.md) |
+| 想贡献 | [CONTRIBUTING.md](CONTRIBUTING.md) |
+
+**目录**
+
+1. [它能回答什么问题](#它能回答什么问题)
+2. [30 秒上手](#30-秒上手)
+3. [现在能干什么](#现在能干什么)
+4. [命令速查](#命令速查)
+5. [三个运行前提](#三个运行前提)
+6. [已知局限](#已知局限)
+7. [回滚 / 卸载](#回滚--卸载)
+8. [文档索引](#文档索引)
 
 ## 它能回答什么问题
 
@@ -79,8 +99,6 @@ node tools\bench.mjs run            # 性能基线：9 条只读用例串行跑�
 | 视频评论 | `opencli douyin comments <视频ID\|链接\|短链> [--limit N] [--all] [--stop-at-cid <cid>] [--with-replies]` | `--limit` 默认 **50**，1~500；`--all` 翻到 `has_more=0`；`--stop-at-cid` 早停（与 `--all` 互斥） |
 | 群发消息 | `opencli douyin group-send <关键词\|index> "<文本>" [--confirm] [--replace-draft]` | 文本 1~500 字符；`--confirm` 才真发，默认 dry-run |
 
-输出列见上表「现在能干什么」。
-
 公共开关：
 
 - `-f table|json`：输出格式，脚本用 `json`。
@@ -88,9 +106,11 @@ node tools\bench.mjs run            # 性能基线：9 条只读用例串行跑�
 - `--window foreground|background`：自动化窗口位置，默认 `background`。
 - `<target>` 解析（后 3 条共用）：先会话名**精确**、再**子串**（忽略大小写、剥掉 `（2）` 角标）；都没命中且是纯数字才当 `inbox` 的 `index`（1 起）。
 
-退出码、列语义、逐条排查手法见 [docs/USAGE.md](docs/USAGE.md)。
+退出码、输出列语义、逐条排查手法见 [docs/USAGE.md](docs/USAGE.md)。
 
-## ⚠️ 三个运行前提（照这个顺序怀疑，别先怀疑 bug）
+## 三个运行前提
+
+> ⚠️ 照这个顺序怀疑，别先怀疑 bug。
 
 1. **不能并发**：6 条命令共用一个暖标签（`siteSession:'persistent'`，`site:douyin`），同时跑会互相抢标签、互相打断；**串行没问题**（`verify.ps1` 已串行，并用 `~/.opencli/dy-im.lock` 加锁）。
 2. **冷启动慢正常**：首次 / 标签被关 / 重启后要付一次 `/chat` 冷导航，实测 **7~40s**，必然超 20s 目标。
@@ -102,12 +122,12 @@ node tools\bench.mjs run            # 性能基线：9 条只读用例串行跑�
 
 ```
 opencli-douyin-im/
-├─ src/douyin/   # 适配器源码：im.js（共享 helper）+ 6 条命令各一个文件
-├─ scripts/      # install / verify / uninstall / sync-back 四个 ps1
-├─ wip/          # 未启用的适配器（comment-reply.js）与原因
-├─ tools/        # dy.ps1、digest.mjs、archive.mjs、bench.mjs 等，不参与安装
-├─ docs/         # 用户手册、技术底稿、调研与评审原稿
-├─ package.json  # npm scripts：install / uninstall / verify
+├─ src/douyin/ # 适配器源码：im.js（共享 helper）+ 6 条命令各一个文件
+├─ scripts/ # install / verify / uninstall / sync-back 四个 ps1
+├─ wip/ # 未启用的适配器（comment-reply.js）与原因
+├─ tools/ # dy.ps1、digest.mjs、archive.mjs、bench.mjs 等，不参与安装
+├─ docs/ # 用户手册、技术底稿、调研与评审原稿
+├─ package.json # npm scripts：install / uninstall / verify
 ├─ README.md
 └─ CHANGELOG.md
 ```
@@ -170,8 +190,11 @@ Remove-Item "$env:USERPROFILE\.opencli\clis\douyin\im.js","$env:USERPROFILE\.ope
 | [docs/USAGE.md](docs/USAGE.md) | 用户手册：速查表、列语义、退出码、故障排查 |
 | [docs/BENCH.md](docs/BENCH.md) | 性能基准工具 `tools/bench.mjs` 的用法、基线读数与判读规则 |
 | [docs/ARCHIVE.md](docs/ARCHIVE.md) | 评论本地存档与检索 `tools/archive.mjs`（存档格式、query/stats） |
+| [docs/AUTOPOST.md](docs/AUTOPOST.md) | 自动发送队列 `tools/autopost.mjs`，默认 dry-run |
 | [docs/DOM-NOTES.md](docs/DOM-NOTES.md) | 技术底稿：选择器、fiber 取 uid、去重链、时间预算（可复现事实 + 实测/未验证标记） |
 | [docs/reviews/](docs/reviews/) | 能力审计、上游调研、官方 API 结论、适配器契约、独立审查、群 DOM 实测 |
+| [docs/INTRO-zh.md](docs/INTRO-zh.md) | 中文介绍（可直接转发） |
+| [docs/RELEASE-0.8.0.md](docs/RELEASE-0.8.0.md) | 0.8.0 发布说明（英文） |
 
 ## 贡献
 

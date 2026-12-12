@@ -1,0 +1,89 @@
+# ci — static checks only.
+#
+# Nothing here may need a browser, a Douyin login, an opencli profile or network
+# access to douyin.com: every check is a pure syntax check or a pure-function unit
+# test, so it can run on a stock GitHub runner.
+name: ci
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: node ${{ matrix.node }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        node: ['18', '20', '22']
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Node ${{ matrix.node }}
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+
+      # --ignore-scripts on purpose: the package "install" script is
+      # `pwsh -File scripts/install.ps1`, which copies the adapters into the *user's*
+      # opencli directory. That is local setup, not a build step — it needs pwsh and
+      # a ~/.opencli profile, and CI must never write into a runner's home dir.
+      - name: Install dependencies
+        run: npm install --ignore-scripts --no-audit --no-fund
+
+      # node --check parses every adapter without executing it: catches syntax errors
+      # (and a truncated file) even in the modules the tests cannot import.
+      - name: Syntax check (node --check)
+        shell: bash
+        run: |
+          set -uo pipefail
+          failed=0
+          while IFS= read -r -d '' file; do
+            echo "node --check $file"
+            node --check "$file" || failed=1
+          done < <(find src tools -type f \( -name '*.js' -o -name '*.mjs' \) -print0 | sort -z)
+          if [ "$failed" -ne 0 ]; then
+            echo "::error::at least one source file failed node --check"
+            exit 1
+          fi
+
+      - name: Tests
+        run: npm test
+
+  powershell:
+    name: powershell syntax (windows)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Parse scripts/*.ps1
+        shell: pwsh
+        run: |
+          $failed = @()
+          foreach ($file in Get-ChildItem -Path scripts -Filter *.ps1 -File) {
+            $tokens = $null
+            $errors = $null
+            [System.Management.Automation.Language.Parser]::ParseFile($file.FullName, [ref]$tokens, [ref]$errors) | Out-Null
+            if ($errors.Count -gt 0) {
+              foreach ($error in $errors) {
+                Write-Host "::error file=$($file.FullName),line=$($error.Extent.StartLineNumber)::$($error.Message)"
+              }
+              $failed += $file.Name
+            } else {
+              Write-Host "ok   $($file.Name)"
+            }
+          }
+          if ($failed.Count -gt 0) {
+            Write-Host "::error::PowerShell parse errors in: $($failed -join ', ')"
+            exit 1
+          }

@@ -28,6 +28,10 @@
   "scripts": {
     "install": "pwsh -NoProfile -File scripts/install.ps1",
     "uninstall": "pwsh -NoProfile -File scripts/uninstall.ps1",
-    "verify": "pwsh -NoProfile -File scripts/verify.ps1"
+    "verify": "pwsh -NoProfile -File scripts/verify.ps1",
+    "test": "node --test"
+  },
+  "devDependencies": {
+    "@jackwener/opencli": "^2.0.3"
   }
 }

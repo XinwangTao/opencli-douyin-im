@@ -1,0 +1,11 @@
+# 关掉空白 issue：请走 issue 模板，或先看下面的入口。
+blank_issues_enabled: false
+
+# 没有开 Discussions（/discussions 返回 404），所以按约定把非缺陷问题指向 Security。
+contact_links:
+  - name: 🔐 安全漏洞 / 凭据泄露 (Security)
+    url: https://github.com/XinwangTao/opencli-douyin-im/security/policy
+    about: 请不要公开提 issue：按 SECURITY.md 的流程私下报告（涉及 cookies、账号、风控细节）。
+  - name: 📖 安装与用法 (README)
+    url: https://github.com/XinwangTao/opencli-douyin-im#readme
+    about: 装不上、命令怎么用、退出码含义，先看 README 与 CHANGELOG。
