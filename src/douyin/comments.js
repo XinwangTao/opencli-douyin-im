@@ -47,6 +47,139 @@ const DEBUG_TIMING = (() => {
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
+// ── Signature readiness + one retry ─────────────────────────────────────────
+// Measured on a live page (2026-12), same URL, same cookies, one process:
+//   * `window.fetch` (douyin's byted SDK wrapper) -> HTTP 200, 269,428 bytes of JSON
+//   * native `fetch` (a fresh same-origin iframe: the "page only just navigated,
+//     the signing hook is not installed yet" case) -> HTTP 200, body length 0
+//     (identical with `cache: 'no-store'`, so it is the signature, not a cache miss)
+// So "the page's fetch is still the native one" IS the empty-body condition, and it
+// is determinable. It is also genuinely racy: `page.goto` resolving does not mean
+// the SDK has patched fetch yet — probed 0 ms after a settle, the hook was still
+// native in 2 of 3 runs, and whether the request wins that race was a coin flip.
+// A fixed sleep is both slower and unreliable, so poll the signal itself, bounded.
+const SIGN_READY_TIMEOUT_MS = 8000;
+const SIGN_READY_POLL_MS = 100;
+const SIGN_RETRY_DELAY_MS = 1000;
+
+/**
+ * Determinable "the next fetch will be signed" probe.
+ *
+ * A native `fetch` stringifies to `function () { [native code] }`; the SDK's
+ * wrapper does not. `readyState` keeps us from firing at a document that is still
+ * being replaced (the hook there belongs to the outgoing page).
+ */
+export function buildSignReadyEvaluate() {
+    return `({
+      readyState: String(document.readyState),
+      hook: !/\\[native code\\]/.test(String(window.fetch)),
+      fetchTag: String(window.fetch).slice(0, 80),
+      acrawler: typeof window.byted_acrawler,
+    })`;
+}
+
+/**
+ * Poll until in-page fetch is signed, bounded by SIGN_READY_TIMEOUT_MS.
+ *
+ * Never throws and never turns a slow page into a hard failure: if the signal
+ * never appears we return the last probe and let the caller's single retry decide.
+ * An `evaluate` that fails mid-navigation is exactly what we are waiting out, so
+ * it is swallowed and polled again.
+ */
+export async function waitForSignReady(page, timeoutMs = SIGN_READY_TIMEOUT_MS) {
+    const startedAt = Date.now();
+    let last = null;
+    for (;;) {
+        try {
+            last = requireEvaluateObject(await page.evaluate(buildSignReadyEvaluate()), '签名就绪探测');
+            if (last.hook === true && last.readyState === 'complete') {
+                if (DEBUG_TIMING) {
+                    console.error(`[douyin comments] 签名钩子就绪（等待 ${Date.now() - startedAt}ms）`);
+                }
+                return last;
+            }
+        } catch (error) {
+            last = { error: String((error && error.message) || error) };
+        }
+        if (Date.now() - startedAt >= timeoutMs) {
+            if (DEBUG_TIMING) {
+                console.error(
+                    `[douyin comments] 签名钩子未在 ${timeoutMs}ms 内就绪`
+                    + `（fetch=${last?.fetchTag ?? last?.error ?? 'unknown'}），仍尝试一次`,
+                );
+            }
+            return last;
+        }
+        await page.wait(SIGN_READY_POLL_MS / 1000);
+    }
+}
+
+/**
+ * "The server answered, but it did not sign the request" — the ONLY condition
+ * worth re-issuing (the same argv works a moment later).
+ *
+ * Decided from the payload, not from the thrown error, because readPayload also
+ * tags a fetch that THREW with COMMENT_SIGN_HINT: a transport abort is not a
+ * signature answer, and retrying it would be exactly the "paper over the real bug"
+ * the acceptance script forbids. So:
+ *   * `ln === 0`                -> HTTP 200 + empty body = unsigned  -> retry
+ *   * `ok === true`, `code !== 0` -> signed but rejected            -> retry
+ *   * `total:0 + comments:[]`   -> valid JSON, never reaches here   -> 1 request
+ *   * `err` / `bad` / HTTP !200 -> different problem                -> no retry
+ */
+export function isUnsignedPayload(payload) {
+    if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return false;
+    if (payload.err) return false;
+    if (payload.bad) return false;
+    if (payload.ln === 0) return true;
+    return payload.ok === true && Number(payload.code) !== 0;
+}
+
+/** The upgraded error after BOTH attempts came back unsigned. */
+export function buildSignRetryError(payload) {
+    const status = Number(payload?.st) || 0;
+    const what = payload?.ln === 0
+        ? `连续 2 次拿到空 body（HTTP ${status}）`
+        : `连续 2 次被服务端拒绝（status_code=${Number(payload?.code)}，${String(payload?.msg || 'no message')}）`;
+    return new CommandExecutionError(
+        `Douyin 评论列表${what}，签名未补齐；`
+        + '确认浏览器停在已登录的 douyin.com 页面，或把窗口切到前台后重试',
+        COMMENT_SIGN_HINT,
+    );
+}
+
+/**
+ * Fetch ONE comments page, re-issuing it AT MOST ONCE and only when the answer
+ * was unsigned (see isUnsignedPayload).
+ *
+ * A valid `total:0 + comments:[]` is returned by the FIRST request, so a video
+ * with no comments costs exactly one request. The retry re-uses the SAME cursor:
+ * advancing past an unsigned window would silently skip those comments and still
+ * report has_more=false. A second attempt that fails differently is surfaced as
+ * itself — only "still unsigned" gets the upgraded error.
+ */
+export async function fetchCommentPage(page, awemeId, cursor) {
+    const request = async () => requireEvaluateObject(
+        await page.evaluate(buildCommentPageEvaluate(awemeId, cursor, COMMENT_PAGE_SIZE)),
+        '评论列表',
+    );
+
+    const first = await request();
+    if (!isUnsignedPayload(first)) return readPayload(first, '评论列表');
+
+    console.error(
+        `[douyin comments] 第 1 次请求拿到空 body（cursor=${cursor}，签名未补齐），`
+        + `${SIGN_RETRY_DELAY_MS}ms 后重试一次`,
+    );
+    await sleep(SIGN_RETRY_DELAY_MS);
+    // The hook may have landed while we waited; re-check it before re-issuing.
+    await waitForSignReady(page);
+
+    const second = await request();
+    if (!isUnsignedPayload(second)) return readPayload(second, '评论列表');
+    throw buildSignRetryError(second);
+}
+
 /** Split a user-supplied target into a bare id or a share short link. */
 export function parseTarget(input) {
     const text = String(input ?? '').trim();
@@ -262,11 +395,15 @@ cli({
         let id = target.id;
         if (!id) id = await resolveShortLink(page, target.shortUrl);
         await openVideoPage(page, id);
+        // `goto` resolving is NOT the same as "the signing hook is installed":
+        // fire the first request before it lands and the server answers 200 + an
+        // empty body. Wait for the determinable signal instead of a fixed sleep.
+        await waitForSignReady(page);
 
-        const fetchPage = async (cursor) => readPayload(
-            await page.evaluate(buildCommentPageEvaluate(id, cursor, COMMENT_PAGE_SIZE)),
-            '评论列表',
-        );
+        // One page, with the single retry an unsigned answer deserves (see
+        // fetchCommentPage): a valid `total:0 + comments:[]` is a real result and
+        // comes back from the FIRST request, never a second one.
+        const fetchPage = (cursor) => fetchCommentPage(page, id, cursor);
 
         // Page 1 goes first: readable comments already prove the video exists, so
         // a flaky detail endpoint (it can answer HTTP 403 under load) must not be
@@ -392,9 +529,14 @@ export const __test__ = {
     buildAwemeProbeEvaluate,
     buildCommentPageEvaluate,
     buildReplyPreview,
+    buildSignReadyEvaluate,
+    buildSignRetryError,
+    fetchCommentPage,
     formatShanghaiTime,
     idFromUrl,
+    isUnsignedPayload,
     mapRow,
     parseTarget,
     readPayload,
+    waitForSignReady,
 };

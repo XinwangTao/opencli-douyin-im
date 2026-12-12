@@ -1,9 +1,19 @@
-﻿# verify.ps1 - "is the Douyin IM read-only capability still working?" acceptance run.
+﻿# verify.ps1 - "is the Douyin IM capability still working?" acceptance run.
 #
-# Runs the shipped read-only commands SERIALLY (they share one warm `douyin` browser
-# tab; running them concurrently steals the tab from each other and produces
-# bogus failures), then the static adapter check. Prints PASS/FAIL/SKIP, the
-# elapsed time and the key fields per step, then a summary table.
+# Runs the shipped commands SERIALLY (they share one warm `douyin` browser tab;
+# running them concurrently steals the tab from each other and produces bogus
+# failures): 6 browser commands (inbox, inbox --unread, messages,
+# group-announcements, group-members, comments) + the static adapter check, and
+# finally ONE write command as a DRY-RUN (group-send, never with --confirm).
+# Prints PASS/FAIL/SKIP, the elapsed time and the key fields per step, then a
+# summary table.
+#
+# group-send is the only write command here and it runs DRY-RUN ONLY: without
+# --confirm it opens the conversation and READS the editor, it never types and
+# never clicks send. The step additionally asserts `dry_run === true` and fails
+# LOUDLY if the response ever reports `sent === true` / a missing dry_run flag,
+# so a future edit that turns this acceptance script into a sender cannot pass
+# silently. -SkipGroupSend keeps verify away from write commands entirely.
 #
 # Serial + shared lock: two verify runs (or a verify and a sync-back) must never
 # run at the same time. The lock is %USERPROFILE%\.opencli\dy-im.lock (see
@@ -13,6 +23,8 @@
 #   pwsh -NoProfile -File scripts\verify.ps1
 #   pwsh -NoProfile -File scripts\verify.ps1 -Group "Pcb" -TimeoutSec 110
 #   pwsh -NoProfile -File scripts\verify.ps1 -SkipAdapterCheck
+#   pwsh -NoProfile -File scripts\verify.ps1 -AwemeId 7717139893512926629
+#   pwsh -NoProfile -File scripts\verify.ps1 -SkipGroupSend
 #
 # Browser-bridge transients are retried ONCE, in place: a non-zero exit whose
 # stdout/stderr matches a known bridge drop ("Detached while handling command",
@@ -28,8 +40,15 @@
 [CmdletBinding()]
 param(
     [string]$Group = 'Pcb',
+    # 310+ comments at the time of writing: the step needs a video that can
+    # actually fill --limit 5. Point this at one with 0 comments and the step
+    # reports SKIP (a video with no comments is not a failure).
+    [string]$AwemeId = '7717139893512926629',
     [int]$TimeoutSec = 110,
     [switch]$SkipAdapterCheck,
+    # Keeps verify away from write commands entirely: the group-send dry-run step
+    # is reported as SKIP and counted in the summary instead of being run.
+    [switch]$SkipGroupSend,
     [int]$LockTimeoutSec = 180
 )
 
@@ -38,6 +57,10 @@ $ErrorActionPreference = 'Stop'
 
 if ([string]::IsNullOrWhiteSpace($Group)) {
     Write-Host '[verify] ERROR -Group must not be empty.' -ForegroundColor Red
+    exit 2
+}
+if ([string]::IsNullOrWhiteSpace($AwemeId)) {
+    Write-Host '[verify] ERROR -AwemeId must not be empty.' -ForegroundColor Red
     exit 2
 }
 if ($TimeoutSec -lt 20) {
@@ -158,9 +181,11 @@ $skipped = 0
 $slowestMs = 0
 
 try {
-    Write-DyImBanner 'verify douyin IM read-only capability'
+    Write-DyImBanner 'verify douyin IM capability (read-only + group-send dry-run)'
     Write-Host "opencli     : $opencli"
     Write-Host "group       : $Group"
+    Write-Host "aweme       : $AwemeId  (comments step)"
+    Write-Host "group-send  : $(if ($SkipGroupSend) { 'SKIP (-SkipGroupSend)' } else { 'dry-run only (never --confirm)' })"
     Write-Host "timeout     : ${TimeoutSec}s  ($($script:DyImTimeoutEnvVar)=$TimeoutSec)"
     Write-Host 'order       : serial (the shipped commands share one warm browser tab)'
     Write-Host "repo src    : $(Get-DyImSrcDir)"
@@ -193,7 +218,7 @@ try {
     $lockPath = Enter-DyImLock -TimeoutSec $LockTimeoutSec
 
     # -- 1. inbox -----------------------------------------------------------
-    Write-DyImBanner '1/6 inbox'
+    Write-DyImBanner '1/8 inbox'
     $r = Invoke-VerifyStep -Exe $opencli -Arguments @('douyin', 'inbox', '-f', 'json')
     $e = ConvertFrom-DyImEnvelope $r.Stdout
     $list = Get-DyImRows $e
@@ -219,7 +244,7 @@ try {
     }
 
     # -- 2. inbox --unread ---------------------------------------------------
-    Write-DyImBanner '2/6 inbox --unread'
+    Write-DyImBanner '2/8 inbox --unread'
     $r2 = Invoke-VerifyStep -Exe $opencli -Arguments @('douyin', 'inbox', '--unread', '-f', 'json')
     $e2 = ConvertFrom-DyImEnvelope $r2.Stdout
     $list2 = Get-DyImRows $e2
@@ -243,7 +268,7 @@ try {
     }
 
     # -- 3. messages ---------------------------------------------------------
-    Write-DyImBanner "3/6 messages `"$Group`""
+    Write-DyImBanner "3/8 messages `"$Group`""
     $r3 = Invoke-VerifyStep -Exe $opencli -Arguments @('douyin', 'messages', $Group, '-f', 'json')
     $e3 = ConvertFrom-DyImEnvelope $r3.Stdout
     $list3 = Get-DyImRows $e3
@@ -257,7 +282,7 @@ try {
     }
 
     # -- 4. group-announcements ---------------------------------------------
-    Write-DyImBanner "4/6 group-announcements `"$Group`""
+    Write-DyImBanner "4/8 group-announcements `"$Group`""
     $r4 = Invoke-VerifyStep -Exe $opencli -Arguments @('douyin', 'group-announcements', $Group, '-f', 'json')
     $e4 = ConvertFrom-DyImEnvelope $r4.Stdout
     $list4 = Get-DyImRows $e4
@@ -273,7 +298,7 @@ try {
     }
 
     # -- 5. group-members ----------------------------------------------------
-    Write-DyImBanner "5/6 group-members `"$Group`" --limit 5"
+    Write-DyImBanner "5/8 group-members `"$Group`" --limit 5"
     $r5 = Invoke-VerifyStep -Exe $opencli -Arguments @('douyin', 'group-members', $Group, '--limit', '5', '-f', 'json')
     $e5 = ConvertFrom-DyImEnvelope $r5.Stdout
     $list5 = Get-DyImRows $e5
@@ -307,8 +332,52 @@ try {
         }
     }
 
-    # -- 6. static adapter check --------------------------------------------
-    Write-DyImBanner '6/6 opencli adapter check (static, no browser)'
+    # -- 6. comments ---------------------------------------------------------
+    # A video with comments proves the whole read path (signed fetch + paging +
+    # the summary columns). A video with NO comments returns exit 0 + [] on
+    # purpose (see src/douyin/comments.js): that is a legitimate outcome of a
+    # different -AwemeId, not a failure -> SKIP. exit 66 means the video is
+    # missing/deleted/unreadable, which IS a failure here (unlike `inbox
+    # --unread`, where 66 is "nothing unread"): do not blur the two.
+    Write-DyImBanner "6/8 comments `"$AwemeId`" --limit 5"
+    $r6 = Invoke-VerifyStep -Exe $opencli -Arguments @('douyin', 'comments', $AwemeId, '--limit', '5', '-f', 'json')
+    $e6 = ConvertFrom-DyImEnvelope $r6.Stdout
+    $list6 = Get-DyImRows $e6
+    if ($r6.ExitCode -eq 66) {
+        Add-Row 'comments' 'FAIL' $r6.DurationMs ("exit=66: video {0} missing/unreadable {1}" -f $AwemeId, (Get-DyImFailureDetail $r6 $e6)) -Step $r6
+    } elseif ($r6.ExitCode -ne 0) {
+        Add-Row 'comments' 'FAIL' $r6.DurationMs ("exit={0} {1}" -f $r6.ExitCode, (Get-DyImFailureDetail $r6 $e6)) -Step $r6
+    } elseif ($list6.Count -lt 1) {
+        Add-Row 'comments' 'SKIP' $r6.DurationMs ("exit=0 but 0 comments for aweme $AwemeId (该视频没有评论: not a failure; pass -AwemeId to verify a commented video)") -Step $r6
+        $skipped++
+    } else {
+        $problems6 = @()
+        $required6 = @('index', 'cid', 'user', 'text', 'time', 'total', 'has_more')
+        $missing6 = @()
+        foreach ($field in $required6) {
+            foreach ($row in $list6) {
+                if (-not (Test-DyImHasField $row $field)) { $missing6 += $field; break }
+            }
+        }
+        if ($missing6.Count -gt 0) { $problems6 += "missing field(s): $($missing6 -join ', ')" }
+        $total6 = ConvertTo-DyImInt $list6[0].total 0
+        if ($total6 -le 0) { $problems6 += 'total<=0' }
+        # --limit 5 asks for 5 rows; a video with fewer comments than that is
+        # still a healthy read, so expect min(5,total) like group-members does.
+        $expected6 = [Math]::Min(5, $(if ($total6 -gt 0) { $total6 } else { 5 }))
+        if ($list6.Count -ne $expected6) { $problems6 += "rows=$($list6.Count) expected=$expected6" }
+        $problems6 = @($problems6 | Select-Object -Unique)
+        if ($problems6.Count -gt 0) {
+            Add-Row 'comments' 'FAIL' $r6.DurationMs ("total=$total6 rows=$($list6.Count) :: " + ($problems6 -join '; ')) -Step $r6
+        } else {
+            $hasMore6 = [string]$list6[0].has_more
+            Add-Row 'comments' 'PASS' $r6.DurationMs ("total={0} rows={1} first={2} has_more={3}" -f $total6, $list6.Count, (Get-TextPreview $list6[0].text 20), $hasMore6) -Step $r6
+            if ($r6.DurationMs -gt $slowestMs) { $slowestMs = $r6.DurationMs }
+        }
+    }
+
+    # -- 7. static adapter check --------------------------------------------
+    Write-DyImBanner '7/8 opencli adapter check (static, no browser)'
     if ($SkipAdapterCheck) {
         Add-Row 'adapter check' 'SKIP' 0 '-SkipAdapterCheck given'
         $skipped++
@@ -319,6 +388,57 @@ try {
             Add-Row 'adapter check' 'FAIL' 0 "$bad/$(($checkResults).Count) command(s) reported errors"
         } else {
             Add-Row 'adapter check' 'PASS' 0 "$(($checkResults).Count)/$(($checkResults).Count) commands clean (errors=0)"
+        }
+    }
+
+    # -- 8. group-send (DRY-RUN ONLY - the only write command, run last) -----
+    # Never add --confirm here: without it group-send opens the conversation and
+    # reads the editor (existence / emptiness / button state) without typing a
+    # single character and without clicking send. The assertions below are the
+    # tripwire: if a future edit ever made this a real send, `sent === true` (or
+    # a missing dry_run flag) must fail LOUDLY instead of passing as a green run.
+    Write-DyImBanner "8/8 group-send `"$Group`" (DRY-RUN, never --confirm)"
+    if ($SkipGroupSend) {
+        Add-Row 'group-send (dry-run)' 'SKIP' 0 '-SkipGroupSend given: no write command was invoked'
+        $skipped++
+    } else {
+        $r8 = Invoke-VerifyStep -Exe $opencli -Arguments @('douyin', 'group-send', $Group, 'verify dry-run', '-f', 'json')
+        $e8 = ConvertFrom-DyImEnvelope $r8.Stdout
+        # group-send (dry-run) returns ONE object, not a row array.
+        $d8 = $null
+        if ($null -ne $e8 -and (@($e8.PSObject.Properties.Name) -contains 'data')) {
+            $d8 = if ($e8.data -is [array]) { @($e8.data) | Select-Object -First 1 } else { $e8.data }
+        }
+        if ($r8.ExitCode -eq 66) {
+            Add-Row 'group-send (dry-run)' 'FAIL' $r8.DurationMs ("exit=66: conversation `"$Group`" not found/unopenable {0}" -f (Get-DyImFailureDetail $r8 $e8)) -Step $r8
+        } elseif ($r8.ExitCode -ne 0) {
+            Add-Row 'group-send (dry-run)' 'FAIL' $r8.DurationMs ("exit={0} {1}" -f $r8.ExitCode, (Get-DyImFailureDetail $r8 $e8)) -Step $r8
+        } elseif ($null -eq $d8) {
+            Add-Row 'group-send (dry-run)' 'FAIL' $r8.DurationMs 'exit=0 but no data object (cannot prove the dry-run contract)' -Step $r8
+        } else {
+            $sentNow = ($d8.sent -eq $true)
+            $dryRun = ($d8.dry_run -eq $true)
+            if ($sentNow -or (-not $dryRun)) {
+                Write-Host ''
+                Write-Host '  !!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!' -ForegroundColor Red
+                Write-Host '  [verify] DANGER: verify 意外触发了真实发送!' -ForegroundColor Red
+                Write-Host ("  [verify] sent={0} dry_run={1} group={2}" -f $sentNow, $dryRun, $d8.group) -ForegroundColor Red
+                Write-Host '  [verify] This acceptance script must NEVER send. Check that no' -ForegroundColor Red
+                Write-Host '  [verify] --confirm argument was added to the group-send step.' -ForegroundColor Red
+                Write-Host '  !!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!' -ForegroundColor Red
+                Add-Row 'group-send (dry-run)' 'FAIL' $r8.DurationMs ("sent={0} dry_run={1} :: verify 意外触发了真实发送 (a write leaked through the dry-run guard)" -f $sentNow, $dryRun) -Step $r8
+            } else {
+                $problems8 = @()
+                if (-not ($d8.editor_found -eq $true)) { $problems8 += 'editor_found=false' }
+                if (-not ($d8.button_found -eq $true)) { $problems8 += 'button_found=false' }
+                $problems8 = @($problems8 | Select-Object -Unique)
+                if ($problems8.Count -gt 0) {
+                    Add-Row 'group-send (dry-run)' 'FAIL' $r8.DurationMs ("dry_run=true but " + ($problems8 -join '; ')) -Step $r8
+                } else {
+                    Add-Row 'group-send (dry-run)' 'PASS' $r8.DurationMs ("dry_run=true sent=false editor_found=true button_found=true group={0} is_group={1} editor_empty={2} chars={3}" -f $d8.group, $d8.is_group, $d8.editor_empty, $d8.chars) -Step $r8
+                    if ($r8.DurationMs -gt $slowestMs) { $slowestMs = $r8.DurationMs }
+                }
+            }
         }
     }
 } catch {
@@ -360,6 +480,9 @@ if ($failed -gt 0) {
     Write-Host "   * Raise the budget if the tab is alive but slow: -TimeoutSec 150" -ForegroundColor Yellow
     Write-Host '   * group-members prefers --window background (foreground steals focus' -ForegroundColor Yellow
     Write-Host '     and the member panel sometimes fails to render).' -ForegroundColor Yellow
+    Write-Host '   * comments exit 66 = that video is gone/private: pass another -AwemeId.' -ForegroundColor Yellow
+    Write-Host '   * group-send dry-run needs a reachable conversation: check -Group. It' -ForegroundColor Yellow
+    Write-Host '     never types and never sends; use -SkipGroupSend to stay read-only.' -ForegroundColor Yellow
     Write-Host '   * Logged out? Re-login in the browser, then re-run.' -ForegroundColor Yellow
     if ($retriedTotal -gt 0) {
         Write-Host ''

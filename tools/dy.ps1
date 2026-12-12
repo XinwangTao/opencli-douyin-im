@@ -1,21 +1,25 @@
 #!/usr/bin/env pwsh
-# dy.ps1 - one entry point for the four read-only Douyin IM commands.
+# dy.ps1 - one entry point for the five read-only Douyin commands.
 #
 # Thin wrapper around:
 #   opencli douyin inbox [--unread] [-f table|json]
 #   opencli douyin messages <target>
 #   opencli douyin group-announcements <target>
 #   opencli douyin group-members <target>
+#   opencli douyin comments <target> [--limit N] [--all] [--with-replies]
 #
 # READ-ONLY: nothing in this file sends, replies, deletes or edits anything.
 #
-# Why a lock: all four commands share ONE warm `site:douyin` browser tab
+# Why a lock: all five commands share ONE warm `site:douyin` browser tab
 # (siteSession:'persistent'). Two processes at once steal the tab from each
 # other and produce bogus failures. The lock is a directory, same path the
 # scripts in scripts\ use: %USERPROFILE%\.opencli\dy-im.lock
 #
 # Exit codes are forwarded from opencli (0 ok / 2 argument / 66 empty / 77 auth /
 # 75 timeout). `dy unread` turns 66 ("no unread") into a friendly message + 0.
+# `dy comments` is the exception in the other direction: there 66 means the video
+# is missing/unreadable, so it is a real failure and is forwarded as 66. An empty
+# comment list is NOT 66 — it is a successful read that returns zero rows (exit 0).
 #
 # Cold start: when no warm tab exists yet, the first `/chat` navigation takes
 # 7~64s while the adapter budget is 25s, so the very first browser command tends
@@ -41,7 +45,7 @@ $script:DefaultTimeout = 110
 
 function Write-DyUsage {
     Write-Output @'
-dy - 抖音 IM 只读命令的统一入口（底层是 opencli douyin 的 4 条只读命令）
+dy - 抖音只读命令的统一入口（底层是 opencli douyin 的 5 条只读命令）
 
 用法:
   dy inbox   [--unread] [-Limit N] [-Json]    列出会话（默认 20 条）
@@ -49,6 +53,8 @@ dy - 抖音 IM 只读命令的统一入口（底层是 opencli douyin 的 4 条�
   dy messages <群或人> [-Limit N] [-Json]     读某个会话最近的消息（默认 20 条）
   dy notices  <群> [-Limit N] [-Json]         读群公告（= group-announcements）
   dy members  <群> [-Limit N] [-Json]         读群成员（= group-members，含 user_id/total/truncated）
+  dy comments <视频id或URL> [-Limit N] [-All] [-WithReplies] [-Json]
+                                              读视频评论（= comments，默认 50 条）
   dy digest   [-Top N] [-Out 路径]            生成每日摘要 Markdown（tools\digest.mjs）
   dy check    [-Group 名称]                   跑 scripts\verify.ps1 验收
   dy doctor                                   环境自检（不开浏览器标签）
@@ -56,9 +62,12 @@ dy - 抖音 IM 只读命令的统一入口（底层是 opencli douyin 的 4 条�
 
 参数:
   <群或人>    会话名子串（如 示例群）或 inbox 输出的 index 数字
-  -Limit N    条数上限。范围：inbox 1~100 / messages 1~200 / 公告 1~200 / 成员 1~500
+  <视频id或URL> 纯数字视频 ID、douyin.com/video|note/<id> 链接或 v.douyin.com 短链
+  -Limit N    条数上限。范围：inbox 1~100 / messages 1~200 / 公告 1~200 / 成员 1~500 / 评论 1~500
   -Json       输出 JSON 本体（等价 -f json）。已剥掉 "Update available" 等尾巴，
               可直接 | ConvertFrom-Json
+  -All        comments：翻页到底（仍受 500 条上限保护）
+  -WithReplies comments：附带平台内联的子回复预览（reply_preview）
   -f FMT      输出格式：table(默认) / json / csv / md / yaml / plain
   -Top N      digest 最多列多少条未读（默认 5）
   -Out PATH   digest 额外写入文件（UTF-8）
@@ -69,10 +78,10 @@ dy - 抖音 IM 只读命令的统一入口（底层是 opencli douyin 的 4 条�
   环境变量 OPENCLI_BIN 可指定 opencli 可执行文件（默认从 PATH 找；测试时可指向桩）
 
 运行前提（很重要）:
-  * 4 条命令共用一个暖标签。本工具用目录锁 %USERPROFILE%\.opencli\dy-im.lock
+  * 5 条命令共用一个暖标签。本工具用目录锁 %USERPROFILE%\.opencli\dy-im.lock
     串行化：拿不到锁最多等 180s；锁存在超过 5 分钟视为 stale，警告后强删再抢。
   * 冷启动要付 7~64s 首次导航，第一次慢是正常的。
-  * 暖标签不存在时，数据命令（inbox/unread/messages/notices/members）遇到
+  * 暖标签不存在时，数据命令（inbox/unread/messages/notices/members/comments）遇到
     「exit 66 + 冷启动 hint」会自动重试 1 次（仍在锁内）。若重试后仍是 66，
     先手动暖标签再重试：opencli douyin inbox --window foreground
   * 后台标签被 Chrome 节流会变成 26~70s 甚至 exit 75：先 --window foreground 跑一次。
@@ -82,11 +91,15 @@ dy - 抖音 IM 只读命令的统一入口（底层是 opencli douyin 的 4 条�
   dy inbox --unread
   dy messages 示例群 --limit 40
   dy members 示例群 --json | ConvertFrom-Json
+  dy comments 7717139893512926629 -Limit 3
+  dy comments 7717139893512926629 -All -WithReplies -Json | ConvertFrom-Json
   dy digest --top 10 --out digest.md
   dy check
 
 退出码:
-  0 成功 / 2 参数错（含“该会话不是群”）/ 66 空结果（unread 时视为“没有未读”并返回 0）
+  0 成功 / 2 参数错（含“该会话不是群”、视频 ID 解析不了）/ 66 空结果
+  （unread 时视为“没有未读”并返回 0；comments 时视为“视频不存在/读失败”，
+  按错误处理并透传 66；comments 读到 0 条评论是 exit 0 的空数组）
   / 77 未登录 / 75 超时 / 其它原样透传 opencli
 '@
 }
@@ -449,6 +462,8 @@ $groupName  = $null
 $timeoutSec = $script:DefaultTimeout
 $wantHelp   = $false
 $unreadFlag = $false
+$allFlag    = $false
+$repliesFlag = $false
 
 $i = 0
 while ($i -lt $argv.Count) {
@@ -507,6 +522,16 @@ while ($i -lt $argv.Count) {
     }
     elseif ($low -in @('-unread', '--unread')) {
         $unreadFlag = $true
+        $i++
+        continue
+    }
+    elseif ($low -in @('-all', '--all')) {
+        $allFlag = $true
+        $i++
+        continue
+    }
+    elseif ($low -in @('-withreplies', '--withreplies', '--with-replies')) {
+        $repliesFlag = $true
         $i++
         continue
     }
@@ -577,17 +602,31 @@ $subAliases = @{
     'announcements' = 'group-announcements'
     'members'       = 'group-members'
     'member'        = 'group-members'
+    'comments'      = 'comments'
+    'comment'       = 'comments'
 }
 
-$isData = ($verb -eq 'inbox') -or ($verb -eq 'unread') -or ($verb -in @('messages', 'msg', 'notices', 'notice', 'announcements', 'members', 'member'))
+$isData = ($verb -eq 'inbox') -or ($verb -eq 'unread') -or ($verb -in @('messages', 'msg', 'notices', 'notice', 'announcements', 'members', 'member', 'comments', 'comment'))
 
 if ($isData) {
     $sub = if ($verb -eq 'inbox' -or $verb -eq 'unread') { 'inbox' } else { $subAliases[$verb] }
     $isUnread = ($verb -eq 'unread') -or ($unreadFlag -and $sub -eq 'inbox')
 
     if ($sub -ne 'inbox' -and [string]::IsNullOrWhiteSpace($target)) {
-        Write-DyError "缺少 <群或人>。用法：dy $verb <群名子串|index> [-Limit N] [-Json]"
+        if ($sub -eq 'comments') {
+            Write-DyError '缺少 <视频id或URL>。用法：dy comments <视频ID|视频链接|v.douyin.com 短链> [-Limit N] [-All] [-WithReplies] [-Json]'
+        }
+        else {
+            Write-DyError "缺少 <群或人>。用法：dy $verb <群名子串|index> [-Limit N] [-Json]"
+        }
         exit 2
+    }
+
+    # -All / -WithReplies are comments-only flags; refusing them elsewhere is better
+    # than silently dropping them (they used to fall through to opencli as unknown).
+    if ($sub -ne 'comments') {
+        if ($allFlag) { Write-DyError '-All 只对 comments 有效'; exit 2 }
+        if ($repliesFlag) { Write-DyError '-WithReplies 只对 comments 有效'; exit 2 }
     }
 
     $opencli = Get-DyOpencliCommand
@@ -605,6 +644,10 @@ if ($isData) {
     $fullArgs.Add($sub)
     if ($sub -ne 'inbox' -and $target) { $fullArgs.Add($target) }
     if ($isUnread) { $fullArgs.Add('--unread') }
+    if ($sub -eq 'comments') {
+        if ($allFlag) { $fullArgs.Add('--all') }
+        if ($repliesFlag) { $fullArgs.Add('--with-replies') }
+    }
     foreach ($e in $extra) { $fullArgs.Add($e) }
     if ($limit) { $fullArgs.Add('--limit'); $fullArgs.Add([string]$limit) }
     $fullArgs.Add('-f'); $fullArgs.Add($format)

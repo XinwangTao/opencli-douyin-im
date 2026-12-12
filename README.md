@@ -25,9 +25,11 @@
 
 ```powershell
 pwsh scripts\install.ps1        # 把 7 个文件铺进 ~/.opencli/clis/douyin/
-pwsh scripts\verify.ps1         # 自检：--help 列出 6 条、adapter check errors:0
+pwsh scripts\verify.ps1         # 自检 8 步：6 条浏览器命令 + adapter check + group-send dry-run（绝不发送）
 opencli douyin inbox --unread   # 只看有未读的会话
 ```
+
+`verify.ps1` 现在跑 **8 步**：`inbox` / `inbox --unread` / `messages` / `group-announcements` / `group-members` / `comments` 6 条浏览器命令 + `adapter check` + 最末的 `group-send` **dry-run**（不带 `--confirm`，不输入、不点发送；返回里一旦出现 `sent=true` 或 `dry_run≠true` 会判 FAIL 并醒目告警）。`-SkipGroupSend` 让它完全不碰 write 命令（该步记 SKIP），`-AwemeId <id>` 换评论视频（0 评论的视频该步判 **SKIP** 而不是 FAIL）。
 
 输出长这样（示意，正文已截断）：
 
@@ -39,8 +41,9 @@ Index  Name      Last_message  Time   Unread  Type   Truncated
 更省事的用法（细节看 `pwsh tools\dy.ps1 --help`）：
 
 ```powershell
-pwsh tools\dy.ps1 unread            # 统一入口：inbox / unread / messages / notices / members / digest / check / doctor，默认 table
+pwsh tools\dy.ps1 unread            # 统一入口：inbox / unread / messages / notices / members / comments / digest / check / doctor，默认 table
 pwsh tools\dy.ps1 members -Json     # 加 -Json 出纯 JSON，给脚本吃
+pwsh tools\dy.ps1 comments 7717139893512926629 -Limit 20 -Json   # 读视频评论（-All 翻到底 / -WithReplies 带子回复预览）
 node tools\digest.mjs               # 每日未读 + 公告摘要
 ```
 
