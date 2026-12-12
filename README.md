@@ -52,6 +52,8 @@ node tools\digest.mjs               # 每日未读 + 公告摘要
 2. **冷启动慢是正常的**：第一次 / 标签被关 / 重启后，要付一次 `/chat` 冷导航，实测 **7~40s**，那一次必然超过 20s 目标。
 3. **后台标签被 Chrome 节流**：窗口被遮挡时单趟 `evaluate` 能到 26~70s，6 条命令会全部 `exit 75`。处置：先 `opencli douyin inbox --window foreground` 跑一次，把自动化窗口拉到前台，之后恢复正常。
 
+> **桥接偶发断连会自动重试一次**：`verify.ps1` 遇到 `Detached while handling command` / `Promise was collected` / `detached_mid_command` / `browser disconnected` / `Extension disconnected`（且退出码非 0）会等 2s 原地重试 **1 次**，其它失败（如 `exit 66` 空结果、参数错）不重试；汇总表 `RTY` 列与末行 `retried=N` 会标出这次跑曾经不稳，别把它当成一次过。
+
 ## 命令速查
 
 | 命令 | 语法 | 参数 / 默认 | 输出列 |
