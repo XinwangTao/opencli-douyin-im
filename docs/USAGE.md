@@ -17,7 +17,7 @@
 
 公共开关：
 - `-f table|json`：输出格式，脚本用 json。
-- `--site-session ephemeral`：这次不用暖标签（退回一次性标签，冷导航更慢）。
+- `--site-session ephemeral`：不用暖标签（更慢）。
 - `--window foreground|background`：自动化窗口位置，默认 background。
 - `<target>` 解析（后 3 条共用）：先会话名**精确**再**子串**（忽略大小写、剥掉 `（2）` 角标）；都没命中且是纯数字才当 inbox 的 `index`（1 起）。
 
@@ -45,7 +45,7 @@ opencli douyin group-send "Pcb挂件" "今晚 8 点开会"             # dry-run
 | `kind` | `text` = 有文字；`non-text` = 图片/表情/卡片，此时 `text` 为空（不伪造内容）。 |
 | `role` | 群内身份，取自页面真实标签：`群主` / `管理员` / `成员`；取不到留空（不猜）。 |
 | `user_id` | 成员的抖音 uid，从 React fiber 的 `participant.userId` 读；**成员去重就是靠它精确判重**，空串 = 该行 fiber 里没 uid（此时退回「名字+role」判重）。 |
-| `total` | `group-members`：群成员总数，来自面板标题 `群成员(500)` 的括号；`comments`：该视频评论总数（每行重复）。`0` = 没解析到，不是「没人」。 |
+| `total` | `group-members`：群成员总数，来自面板标题 `群成员(500)` 的括号；`comments`：该视频评论总数（**含子回复**，每行重复；列表只返一级评论，故与行数不等是正常的）。`0` = 没解析到，不是「没人」。 |
 | `truncated` | `false` 才代表这个命令的「全量」。inbox：列表预算内翻到底；群成员：`collected < total`；群公告：DOM 卡片多于返回条数。`true` = 只拿到可见部分。 |
 | `has_more` | 只有 `comments` 有：`true` = 还有没取到的评论（被 `--limit` / `--all` 上限截断，或某页被限流），列表不完整。 |
 | `dry_run` / `sent` | 只有 `group-send` 有：`dry_run=true` = 这次只做了只读检查，没输入、没点发送；`sent=true` 才代表在消息区看到了新的一行。 |
@@ -54,17 +54,17 @@ opencli douyin group-send "Pcb挂件" "今晚 8 点开会"             # dry-run
 
 | 码 | 含义 | 遇到怎么办 |
 |---|---|---|
-| 0 | 成功 | — |
+| 0 | 成功 | `comments` 返回 `[]` = 这个视频没有评论，**不是失败** |
 | 2 | 参数错：`--limit` 非法/越界（不 clamp）、缺 target、index 越界、目标不是群聊 | 看 stderr 的 hint（会列可用会话名/群名），改参数重跑 |
-| 66 | 空结果：没匹配到会话/群里没公告/面板没渲染/`--unread` 过滤后为空 | 先跑 `inbox` 确认名字；`--unread` 为空时看 hint 里的 `truncated` |
+| 66 | 空结果：没匹配到会话/群里没公告/面板没渲染/`--unread` 过滤后为空；`comments` 视频不存在/读失败 | 先跑 `inbox` 确认名字；`--unread` 为空时看 hint 里的 `truncated` |
 | 75 | 超时（opencli 60s 强杀） | 见 §6 第 1 条，先 `--window foreground` 跑一次 |
 | 77 | 未登录（`www.douyin.com` 会话失效） | 在 Chrome 里打开 `https://www.douyin.com/chat` 登录后重跑 |
 
 ## 5. 三个必须知道的运行代价
 
-1. **不能并发**：六条命令共用同一个暖标签（`siteSession:'persistent'`，`site:douyin`）。两条同时跑会互相抢标签、互相打断。串行跑没问题。
-2. **冷启动慢是正常的**：没有暖标签时（第一次 / 标签被关 / 重启后）要付一次 `/chat` 冷导航，实测 **7~40s**，那一次必然超过 20s 目标。跑第二条起才是 3~8s。
-3. **后台标签被 Chrome 节流**：被遮挡时单趟 `evaluate` 能到 26~70s，六条命令会全部 exit 75。处置：先 `opencli douyin inbox --window foreground` 跑一次，把自动化窗口拉到前台。
+1. **不能并发**：六条命令共用同一个暖标签（`siteSession:'persistent'`，`site:douyin`）。同时跑会互相抢标签、互相打断；串行没问题。
+2. **冷启动慢是正常的**：无暖标签（首次 / 被关 / 重启）要付一次 `/chat` 冷导航，实测 **7~40s**，必然超 20s 目标；第二条起 3~8s。
+3. **后台标签被 Chrome 节流**：被遮挡时单趟 `evaluate` 达 26~70s，六条命令全 exit 75；处置：先 `opencli douyin inbox --window foreground` 拉前台。
 
 ## 6. 故障排查
 
@@ -78,7 +78,10 @@ opencli douyin group-send "Pcb挂件" "今晚 8 点开会"             # dry-run
 | `messages 2` 点错会话 | 纯数字会**先按名字**匹配，再退回 index | 想按 index 就保证没有会话名含这个数字；否则直接用名字 |
 | exit 2 说「不是群聊」 | 目标是 1:1 私信（右侧无 聊天/公告/收藏/设置 tab 条） | 群命令只接受群；私信用 `messages` |
 | exit 66 说「**是群**，但面板没渲染」 | 冷标签/后台窗口/面板未布局（不是数据问题） | 命令已自动重跑一次并写清「已重试 N 次 + 暖标签 URL」；还失败就再跑一次，别当成群不存在 |
-| 群成员命令偶发慢到 40s+ | 冷标签首次导航 + 面板重挂载 | 先随便跑一次 `inbox` 暖标签；别在 `--site-session ephemeral` 下抠速度 |
+| `请求失败：Failed to fetch；页面域 <host>，readyState <state>` | 暖标签不在 `douyin.com` 域，非签名问题 | 域守卫自动导航回 `douyin.com`；仍不对报「页面不在 douyin.com 域…」 |
+| `tab list --session "site:douyin"` = `[]` | 看不到适配器租约的标签 | 判据是页面内 `location` / `readyState`；`getCurrentUrl()` 只回放上次 `goto` |
+
+冷启动约 8s（含域守卫导航），暖标签 1.6~2.2s。
 
 排查耗时：`OPENCLI_DY_DEBUG=1` 会把每阶段耗时打到 stderr（如 `ensureChatPage 0.17s / flow 7.6s`）。
 改完/装完自检：`opencli adapter check douyin/{inbox,messages,group-announcements,group-members,comments,group-send}` 应 `errors:0`。
@@ -88,28 +91,46 @@ opencli douyin group-send "Pcb挂件" "今晚 8 点开会"             # dry-run
 1. **冷启动**：无暖标签时仍付 7~40s 冷导航，那一次必然超 20s。
 2. **`--limit` 可能拿不满**：消息窗口约 15 行、最多滚 5 轮；`--limit 200` 常只回 11~40 条，返回实际条数（`slice(-limit)`），不报错也不伪造。
 3. **群成员只拿预算内滚到的**：`--limit 50` 能满；500 人群 `--limit 500` 拿不全，带 `truncated=true` 返回已拿到的行（设计内降级）。
-4. **成员去重是 `名字+role`**：同群两个同名同身份的人会合并成一条（fiber 里的 userId 没接）。
+4. **成员去重是降级链** `userId` → `secUid` → `名字+role`：三层全缺且同群同名同身份才会合并成一条。
 5. **同一角色内顺序偶尔与面板不一致**（陈旧窗口先被采到），角色分组始终正确。
 6. **群公告滚动合并未在真群验证**：现有群公告各 1~2 条，列表没溢出；溢出时靠 `truncated` 报。
 7. `total=0`（标题解析不到）的路径未实测。
-8. 附件正文只取文本：公告里的 URL 不单独输出，换行折成空格。
-9. 只读命令不发消息，唯一副作用是**点开会话会把该会话标为已读**；`group-send` 是唯一的写命令（默认 dry-run）。
-10. 六条命令共用一个暖标签：并发会互相打断；标签被遮挡会被节流（见 §5）。
+8. 公告正文只取文本：URL 不单独输出，换行折成空格。
+9. 只读命令不发消息；唯一副作用是点开会话会标为已读。`group-send` 是唯一写命令。
+10. 六条命令共用一个暖标签（并发打断 / 遮挡节流见 §5）。
 11. **评论回复未启用**：`comment-reply` 在仓库 `wip/`，不进安装/卸载清单（用户决定评论只读，且提交路径从未真发验证）。
+12. **子回复读不全**：只有平台内联的 1~3 条预览，专门的子回复接口返回空 body。
+13. **偶发 `exit 1`「返回空 body（HTTP 200）」**：签名 hook 未就绪；命令内已等待 + 重试 1 次，两次仍失败如实报错（不把空数据当「没有评论」）。
+14. **`videos` 的 `comment_count` 与 `comments` 的 `total` 会不一致**（缓存/删除），各自用即可，不要对账。
 
 ## 8. 回滚 / 卸载
 
 改动全在覆盖层 `~/.opencli/clis/douyin/`，npm 包 `@jackwener/opencli` 一个字节没动：
-- 新增 7 个文件：`im.js`（共享 helper，本身不是命令）+ `inbox.js` + `messages.js` + `group-announcements.js` + `group-members.js` + `comments.js` + `group-send.js`。
-- 因为用户层与包内同名会覆盖，才多出这 6 条命令；删掉文件即恢复原状。
+- 新增 7 个文件：`im.js` + `inbox.js` + `messages.js` + `group-announcements.js` + `group-members.js` + `comments.js` + `group-send.js`。
+- 用户层同名即覆盖，删文件即恢复原状。
 
-**推荐：只删这 7 个文件**（保留同目录其它本地覆盖，如 `hotlist.js`）：
+**推荐：只删这 7 个文件**（保留 `hotlist.js` 等本地覆盖）：
 
 ```powershell
 Remove-Item "$env:USERPROFILE\.opencli\clis\douyin\im.js","$env:USERPROFILE\.opencli\clis\douyin\inbox.js","$env:USERPROFILE\.opencli\clis\douyin\messages.js","$env:USERPROFILE\.opencli\clis\douyin\group-announcements.js","$env:USERPROFILE\.opencli\clis\douyin\group-members.js","$env:USERPROFILE\.opencli\clis\douyin\comments.js","$env:USERPROFILE\.opencli\clis\douyin\group-send.js"
 ```
 
-**`opencli adapter reset douyin`** 也能「恢复官方版本」，但它删的是**整个** `~/.opencli/clis/douyin/` 目录（连 `hotlist.js` 等既有本地覆盖一起删），别随手用。`adapter reset --all` 删所有站点覆盖，更危险。
+**别用 `opencli adapter reset douyin`**：它删的是整个 `~/.opencli/clis/douyin/`（连 `hotlist.js` 等本地覆盖一起删），`--all` 更危险。
 
 删除后验证：`opencli douyin --help` 不再列出这 6 条；`opencli list --site douyin` 回到包内 18 条。
 注：`convention-audit` 只读包内 `cli-manifest.json`，**不会**因为这些命令变多/变少，这是设计如此。
+
+## 9. 摘要（`node tools\digest.mjs`）
+
+四段：`未读` / `群公告` / **`新评论`** / `健康`。参数：`--no-comments` 关段；`--comment-videos N` 最近 N 个作品（默认 3，1~10）；`--comment-limit M` 每作品 M 条（默认 20，1~50）；按 `cid` 去重，只报上次以来新增（状态文件 `tools\.digest-state.json`）；跳过 `comment_count=0` 的作品；整体 180s 预算，超时即停并在健康段说明。
+
+`## 新评论` 段（没读到 ≠ 没有）：
+
+| 情况 | 输出 |
+|---|---|
+| 成功、0 新增 | `## 新评论（0）` + `（自上次运行以来没有新评论）` |
+| 成功、有新增 | `## 新评论（N）` + 逐条列出 |
+| 全部失败 | `## 新评论（读取失败）` + `（本次所有评论请求都失败，无法判断是否有新评论，见健康段）` |
+| 部分失败 | 列出新增 + `（N 个作品读取失败，其余 N 个已检查；实际新增可能更多）` |
+
+首次运行+全部失败、无 `aweme_id`、预算耗尽在首请求前 → 都报「读取失败」且**不建基线**；状态文件只在 ≥1 个 `comments` 成功时写；**退出码仍为 0**（只有 `inbox` 失败才非 0）。

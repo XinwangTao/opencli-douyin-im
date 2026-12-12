@@ -4,6 +4,24 @@
 
 倒序。版本从 `0.1.0` 起；同一天内按修复轮次递增。
 
+## 0.6.1 — 2026-12-12（域守卫 + 摘要不再把没读到说成没有）
+
+- 修：`comments` 新增**域守卫**——发请求前先确认页面确实在 `douyin.com` 域，不在就主动导航过去。修的是暖标签停在别的域时相对 URL 的 fetch 抛 `Failed to fetch`、旧版误报成「签名未补齐」的真 bug。
+- 修：错误文案现在能区分三种——页面域不对（「页面不在 douyin.com 域（当前 <url>），已尝试导航但仍不对」）/ fetch 抛异常（「请求失败：<原始错误>；页面域 <host>，readyState <state>」）/ HTTP 200 但空 body（仍是「签名未补齐」，这个判断是对的）。
+- 修：摘要不再「把没读到说成没有」。`## 新评论` 四种形态：全部成功、0 新增 → `## 新评论（0）` +「（自上次运行以来没有新评论）」；全部成功、有新增 → 逐条列出；**全部失败** → `## 新评论（读取失败）` +「（本次所有评论请求都失败，无法判断是否有新评论，见健康段）」；**部分失败** → 正常列出新增 +「（N 个作品读取失败，其余 N 个已检查；实际新增可能更多）」。
+- 修：首次运行 + 全部失败 → 报「读取失败」，**不建基线**（只有至少成功一个视频才建）；状态文件只在至少 1 个 `comments` 成功时才写（避免丢基线）；`videos` 一个 `aweme_id` 都拿不到、或预算耗尽发生在首个请求之前 → 同样报「读取失败」，不再报 0。**退出码仍为 0**（摘要本身生成成功，具体失败看健康段与上面那段文字）。
+- 记：**排查陷阱**——不要用 `opencli browser tab list --session "site:douyin"` 返回 `[]` 判断「暖标签不存在」，它看不到适配器租约的标签，`[]` 是误导；`page.getCurrentUrl()` 回放的也只是上次 `goto` 的目标 URL（opencli 缓存），不能校验当前真实域。真判据是页面内 `location` / `readyState`。
+- 实测：冷启动首跑（含域守卫导航）约 8s；暖标签下 1.6~2.2s。
+
+## 0.6.0 — 2026-12-12（评论入口 + 验收 8 步 + 摘要新评论）
+
+- 增：`comments` 进 `tools\dy.ps1`：`comments <视频id或URL> [-Limit N] [-All] [-WithReplies] [-Json]`（命令本体 0.5.0 已上线，本轮补入口）。
+- 增：`comments` 进 `scripts\verify.ps1`，验收由 7 步扩到 **8 步**：6 条浏览器命令（`inbox` / `inbox --unread` / `messages` / `group-announcements` / `group-members` / `comments`）+ `adapter check` + 末尾 `group-send` **dry-run**。返回里一旦出现 `sent=true` 或 `dry_run≠true` 判 FAIL 并醒目告警；`-SkipGroupSend` 让该步记 SKIP，`-AwemeId <id>` 换评论视频（0 评论判 SKIP 不判 FAIL）。
+- 修：`comments` 偶发 `exit 1`「返回空 body（HTTP 200）」——抖音签名 hook 未就绪时的表现。命令内部等待 + **重试 1 次**；连续两次仍失败就如实报错，**不会把空数据当成「没有评论」**。
+- 增：`tools\digest.mjs` 摘要从三段变四段：`未读` / `群公告` / **`新评论`** / `健康`。新参数 `--no-comments`（关闭该段）、`--comment-videos N`（默认 3，1~10）、`--comment-limit M`（默认 20，1~50）。按评论 `cid` 去重，只报上次运行以来新增的（状态文件 `tools\.digest-state.json`）；跳过 `comment_count=0` 的作品；整体 180s 预算，超时停止并在健康段说明。`## 新评论` 按「到底读到没有」分四种形态（0 新增 / 有新增 / 全部失败 / 部分失败），详见 0.6.1。
+- 记：`comment-reply` 仍在 `wip/`，**未启用**（评论只读不变）。
+- 改：`README.md` / `docs\USAGE.md` 补评论列语义、退出码与三条已知局限（子回复读不全 / 偶发空 body / `comment_count` 与 `total` 不一致）。
+
 ## 0.5.0 — 2026-12-12（读评论 + 群发 + 回复移出 + 清单修补）
 
 - 增：`opencli douyin comments <视频ID|链接|短链> [--limit N] [--all] [--with-replies]`（只读）。在已登录页面内调签名接口、分页翻完；`--limit` 默认 50（1~500），`--all` 翻到 `has_more=0`；输出 `index,cid,user,text,likes,replies,time,ip,pinned,author_digged,reply_preview,total,has_more`，`-f table` 可用。

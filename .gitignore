@@ -22,3 +22,7 @@ out/
 # autopost sent-registry: losing it means duplicate sends to a group, never commit it
 .autopost-state.json
 .autopost-state.json.tmp-*
+
+# digest comment baseline: losing it means re-reporting the same comments as "new"
+.digest-state.json
+.digest-state.json.tmp-*

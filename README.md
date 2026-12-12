@@ -2,7 +2,7 @@
 
 最后更新：2026-12-12
 
-给 [opencli](https://www.npmjs.com/package/@jackwener/opencli) 加 6 条抖音命令：5 条**只读**（列会话、读消息、读群公告、读群成员、读视频评论）+ 1 条**写**（`group-send` 群发/私信一条纯文本，默认 dry-run）。
+给 [opencli](https://www.npmjs.com/package/@jackwener/opencli) 加 6 条抖音命令：5 条**只读** + 1 条**写**（`group-send` 群发/私信一条纯文本，默认 dry-run）。
 
 实现方式是**用户覆盖层**（`~/.opencli/clis/douyin/`）：npm 包 `@jackwener/opencli` 一个字节没改，删掉 7 个文件即恢复原状。只读命令全程只点开/滚动，**不发消息**。
 
@@ -44,7 +44,7 @@ Index  Name      Last_message  Time   Unread  Type   Truncated
 pwsh tools\dy.ps1 unread            # 统一入口：inbox / unread / messages / notices / members / comments / digest / check / doctor，默认 table
 pwsh tools\dy.ps1 members -Json     # 加 -Json 出纯 JSON，给脚本吃
 pwsh tools\dy.ps1 comments 7717139893512926629 -Limit 20 -Json   # 读视频评论（-All 翻到底 / -WithReplies 带子回复预览）
-node tools\digest.mjs               # 每日未读 + 公告摘要
+node tools\digest.mjs               # 每日摘要：未读 + 公告 + 新评论（参数见 docs/USAGE.md §9）
 ```
 
 **第一次跑会慢**：没有暖标签时要付一次 `/chat` 冷导航，实测 **7~40s**，属正常；跑第二条起才是 3~8s。走 `tools\dy.ps1` 时撞上冷启动会**自动重试 1 次**（stderr 打一行 `[dy] 冷启动未在预算内就绪…`），所以通常你不用管；直接调 `opencli douyin` 则没有这层兜底，失败了再跑一次即可。
@@ -108,6 +108,9 @@ opencli-douyin-im/
 11. **「是群但面板没渲染」只重试一次**：两次都撞上仍 `exit 66`（诚实失败，不硬拖到 60s 强杀）。看到 66 时先看 hint 里有没有「已重试 N 次」。
 12. **`convention-audit` 看不到用户层**：它只读包内 `cli-manifest.json`，命令数不会因为本覆盖层变多，这是设计如此。
 13. **评论回复未启用**：`comment-reply` 已移入 `wip/`，不进安装/卸载清单；用户决定评论只读，且提交路径从未真发验证（技术底稿见 [wip/README.md](wip/README.md)）。
+14. **子回复读不全**：只有平台内联的 1~3 条预览，专门的子回复接口返回空 body。
+15. **偶发 `exit 1`「返回空 body（HTTP 200）」**：签名 hook 未就绪；命令内已等待 + 重试 1 次，两次仍失败如实报错（不把空数据当「没有评论」）。
+16. **`videos` 的 `comment_count` 与 `comments` 的 `total` 会不一致**（缓存/删除），各自用即可，不要对账。
 
 ## 回滚 / 卸载
 

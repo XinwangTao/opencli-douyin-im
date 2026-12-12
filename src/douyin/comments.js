@@ -29,7 +29,48 @@ import {
 } from './im.js';
 
 const VIDEO_PATH = /^\/(?:share\/)?(?:video|note)\/(\d+)\/?$/;
+// Exact hosts accepted in a USER-SUPPLIED link (parseTarget / idFromUrl).
 const HOSTS = new Set(['douyin.com', 'www.douyin.com', 'v.douyin.com', 'www.iesdouyin.com', 'iesdouyin.com']);
+
+/**
+ * "Is this hostname inside douyin.com?" — the page-domain guard's predicate.
+ *
+ * Deliberately suffix-based rather than the HOSTS set: the guard has to answer
+ * for whatever the browser is standing on (www / m / v / a player subdomain),
+ * while HOSTS only ever validates a URL the user typed.
+ */
+export function isDouyinHost(value) {
+    const host = String(value || '').trim().toLowerCase().replace(/^\.+/, '');
+    if (!host) return false;
+    return host === 'douyin.com' || host.endsWith('.douyin.com')
+        || host === 'iesdouyin.com' || host.endsWith('.iesdouyin.com');
+}
+
+// ── Page-domain guard ───────────────────────────────────────────────────────
+// The bug this section exists for (measured 2026-12): with no warm `site:douyin`
+// tab, the command ran on a fresh blank document, fetched the comment endpoint as
+// an ABSOLUTE cross-origin URL from `about:blank`, and Chrome answered the
+// TypeError "Failed to fetch" — which the old code reported as "签名未补齐".
+//
+// Two things make the old guard silently useless, so neither may be trusted here:
+//   * `page.getCurrentUrl()` answers from the URL the last `page.goto()` was
+//     ASKED for (opencli caches it as `_lastUrl`), so it says douyin.com while the
+//     tab is still about:blank.
+//   * `page.goto()` resolving does not mean the document arrived; cold navigation
+//     to douyin.com measured 7–40s in this environment.
+// Hence: probe `location`/`document` IN the page, and poll until the document is
+// really there instead of sleeping a fixed amount.
+const DOMAIN_READY_POLL_MS = 250;
+/** Cold navigation to douyin.com measured 7–40s; wait at most this long for it. */
+export const DOMAIN_NAV_BUDGET_MS = 30000;
+/** opencli kills a browser command at 60s; keep head-room for rendering the rows. */
+const COMMAND_SOFT_LIMIT_MS = 52000;
+/** The guard may never starve page 1: always leave at least this much of the kill budget. */
+const PAGE_MIN_MS = 8000;
+const DOMAIN_HINT = '共享标签不在 douyin.com，相对/绝对 fetch 都发不出去：先 opencli browser open "https://www.douyin.com/" '
+    + '--session "site:douyin" 把页面导航过去，或用 opencli douyin comments <id> --window foreground 重试';
+const TRANSPORT_HINT = '这是传输/域问题，不是签名问题：确认共享标签停在 douyin.com'
+    + '（opencli browser state --session "site:douyin"），或用 --window foreground 重试';
 // Any of these means the browser carries a real douyin login; without them every
 // signed endpoint answers like a logged-out visitor.
 const SESSION_COOKIES = ['sessionid', 'sessionid_ss', 'sid_tt', 'uid_tt'];
@@ -148,24 +189,170 @@ export function buildSignRetryError(payload) {
     );
 }
 
+// ── Live page probe (authoritative; see the guard note above) ───────────────
+
 /**
- * Fetch ONE comments page, re-issuing it AT MOST ONCE and only when the answer
- * was unsigned (see isUnsignedPayload).
+ * Read the page's real location/readiness FROM inside the document.
  *
- * A valid `total:0 + comments:[]` is returned by the FIRST request, so a video
- * with no comments costs exactly one request. The retry re-uses the SAME cursor:
- * advancing past an unsigned window would silently skip those comments and still
- * report has_more=false. A second attempt that fails differently is surfaced as
- * itself — only "still unsigned" gets the upgraded error.
+ * `readyState` and the body length are what tell "a douyin document has actually
+ * loaded" apart from "the tab still shows about:blank after a goto was issued".
  */
-export async function fetchCommentPage(page, awemeId, cursor) {
+export function buildPageEnvEvaluate() {
+    return `({
+      href: String(location.href),
+      host: String(location.hostname),
+      readyState: String(document.readyState),
+      bodyText: document.body ? String(document.body.innerText || '').length : 0,
+      bodyChildren: document.body ? document.body.children.length : 0,
+      hook: !/\\[native code\\]/.test(String(window.fetch)),
+    })`;
+}
+
+/** Never throws: an `evaluate` that fails mid-navigation is just "not ready yet". */
+export async function readPageEnv(page) {
+    const blank = {
+        href: '', host: '', readyState: '', bodyText: 0, bodyChildren: 0, hook: false, error: '',
+    };
+    try {
+        const raw = await page.evaluate(buildPageEnvEvaluate());
+        if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+            return { ...blank, error: '页面探测没有返回对象' };
+        }
+        return {
+            href: String(raw.href || ''),
+            host: String(raw.host || '').trim().toLowerCase(),
+            readyState: String(raw.readyState || ''),
+            bodyText: Number(raw.bodyText) || 0,
+            bodyChildren: Number(raw.bodyChildren) || 0,
+            hook: raw.hook === true,
+            error: '',
+        };
+    } catch (error) {
+        return { ...blank, error: String((error && error.message) || error) };
+    }
+}
+
+/** "A douyin document is really loaded here" — the only state worth fetching from. */
+export function isPageReady(env) {
+    if (!env || env.error) return false;
+    if (!isDouyinHost(env.host)) return false;
+    if (env.readyState !== 'complete') return false;
+    return env.bodyText > 0 || env.bodyChildren > 0;
+}
+
+/** One-line "where was the page when it failed" for an error message. */
+export function describePageEnv(env) {
+    if (!env) return '';
+    const host = env.host || 'unknown';
+    const state = env.readyState || 'unknown';
+    if (env.error) return `页面探测失败（${env.error}），上一次域 ${host}，readyState ${state}`;
+    return `页面域 ${host}，readyState ${state}`;
+}
+
+/**
+ * Land the shared tab on douyin.com and PROVE it with an in-page probe.
+ *
+ * Returns `{ navigated, target, env }`. When the tab still is not on a loaded
+ * douyin document after a bounded navigation attempt, throws the DOMAIN error —
+ * never the "signature" one: a request that never left the browser was not a
+ * signing failure, and saying so sends the next debugger down the wrong path.
+ */
+export async function ensureDouyinDomain(page, awemeId, options = {}) {
+    const startedAt = Date.now();
+    const budgetMs = Number.isFinite(options.budgetMs) && options.budgetMs > 0
+        ? options.budgetMs
+        : DOMAIN_NAV_BUDGET_MS;
+    const hardEnd = Number.isFinite(options.deadline) ? options.deadline : startedAt + budgetMs;
+    const navEnd = Math.min(startedAt + budgetMs, hardEnd);
+    const settleMs = Number.isFinite(options.settleMs) ? Math.max(0, options.settleMs) : 1200;
+
+    const before = await readPageEnv(page);
+    if (isPageReady(before)) return { navigated: false, target: '', env: before };
+
+    // The video page is the best landing spot (it also warms the SPA the command
+    // needs next); the home page is the fallback for a bare id / short link.
+    const targets = [];
+    if (/^\d+$/.test(String(awemeId || ''))) targets.push(buildDouyinVideoUrl(String(awemeId)));
+    targets.push(`${DOUYIN_WEB_ORIGIN}/`);
+
+    let env = before;
+    let navigated = false;
+    const navErrors = [];
+    for (const target of targets) {
+        if (Date.now() >= navEnd) break;
+        if (DEBUG_TIMING) {
+            console.error(
+                `[douyin comments] 域守卫：当前 "${env.href || 'unknown'}"`
+                + `（${describePageEnv(env)}），导航到 ${target}`,
+            );
+        }
+        try {
+            await page.goto(target, { settleMs });
+            navigated = true;
+        } catch (error) {
+            navErrors.push(String((error && error.message) || error));
+        }
+        // `goto` resolving is not "the document arrived": poll the live document.
+        for (;;) {
+            env = await readPageEnv(page);
+            if (isPageReady(env)) {
+                if (DEBUG_TIMING) {
+                    console.error(
+                        `[douyin comments] 域守卫完成：${env.href}`
+                        + `（耗时 ${Date.now() - startedAt}ms，navigated=${navigated}）`,
+                    );
+                }
+                return { navigated, target, env };
+            }
+            if (Date.now() >= navEnd) break;
+            await page.wait(DOMAIN_READY_POLL_MS / 1000);
+        }
+    }
+    const where = env.href || env.host || before.href || 'unknown';
+    const tried = navigated ? '，已尝试导航但仍不对' : '，也没能导航过去';
+    const detail = env.error ? `；${describePageEnv(env)}` : `（${describePageEnv(env)}，body ${env.bodyText} 字）`;
+    const navNote = navErrors.length ? `；导航错误：${navErrors[0]}` : '';
+    throw new CommandExecutionError(
+        `页面不在 douyin.com 域（当前 ${where}）${tried}${detail}${navNote}`,
+        DOMAIN_HINT,
+    );
+}
+
+/**
+ * Fetch ONE comments page, re-issuing it AT MOST ONCE for the SAME reason it
+ * failed, and never for a different one (see isUnsignedPayload):
+ *
+ *   * transport throw (`Failed to fetch` = page not on douyin.com, or the network
+ *     layer) -> re-arm the DOMAIN once, then re-issue. Re-issuing on the same
+ *     broken page cannot work, and calling it "unsigned" is a lie.
+ *   * HTTP 200 + empty body / rejected-but-signed -> signature retry (below).
+ *   * `total:0 + comments:[]` -> valid result from the FIRST request, one request.
+ *
+ * The retry re-uses the SAME cursor: advancing past an unsigned window would
+ * silently skip those comments and still report has_more=false.
+ */
+export async function fetchCommentPage(page, awemeId, cursor, hooks = {}) {
     const request = async () => requireEvaluateObject(
         await page.evaluate(buildCommentPageEvaluate(awemeId, cursor, COMMENT_PAGE_SIZE)),
         '评论列表',
     );
 
-    const first = await request();
-    if (!isUnsignedPayload(first)) return readPayload(first, '评论列表');
+    // A transport throw is not an answer. Give the domain guard one chance to fix
+    // the page, then re-issue; if it is still a throw, report it AS a transport
+    // failure with the page state, never as "签名未补齐".
+    const reArmDomain = async (payload) => {
+        if (typeof hooks.ensureDomain !== 'function') return payload;
+        console.error(
+            `[douyin comments] 请求传输失败（${String(payload.err)}，cursor=${cursor}）：`
+            + '先确认/修复页面域，再重试一次',
+        );
+        await hooks.ensureDomain();
+        return request();
+    };
+
+    let first = await request();
+    if (first.err) first = await reArmDomain(first);
+    if (!isUnsignedPayload(first)) return readPayload(first, '评论列表', await pageEnvFor(first, page));
 
     console.error(
         `[douyin comments] 第 1 次请求拿到空 body（cursor=${cursor}，签名未补齐），`
@@ -175,9 +362,16 @@ export async function fetchCommentPage(page, awemeId, cursor) {
     // The hook may have landed while we waited; re-check it before re-issuing.
     await waitForSignReady(page);
 
-    const second = await request();
-    if (!isUnsignedPayload(second)) return readPayload(second, '评论列表');
+    let second = await request();
+    if (second.err) second = await reArmDomain(second);
+    if (!isUnsignedPayload(second)) return readPayload(second, '评论列表', await pageEnvFor(second, page));
     throw buildSignRetryError(second);
+}
+
+/** Page state to hang on a transport error; `null` when the payload was an answer. */
+async function pageEnvFor(payload, page) {
+    if (!payload || !payload.err) return null;
+    return readPageEnv(page);
 }
 
 /** Split a user-supplied target into a bare id or a share short link. */
@@ -254,15 +448,21 @@ export function buildReplyPreview(subs) {
 /**
  * Turn one evaluate payload into a JSON object, or throw the right typed error.
  *
- * Order matters: an empty body is the signature trap (not "no data"), and it must
- * not be reported as an empty comment list.
+ * Three different faults used to share one message ("签名未补齐"), which is the
+ * part that made this bug un-debuggable. They are now told apart:
+ *   1. `err`  — the fetch threw (no page in douyin.com, or the network/CORS
+ *               layer). Never a signature problem; carries the page domain and
+ *               readyState so the next step is obvious.
+ *   2. `ln===0` — HTTP 200 with an empty body. THIS is the signature trap, and
+ *               the only case the sign-retry path is allowed to act on.
+ *   3. HTTP !200 / bad JSON — the request reached the server and it answered.
+ *
+ * Order matters: an empty body must not be reported as an empty comment list.
  */
-export function readPayload(payload, label) {
+export function readPayload(payload, label, env = null) {
     const value = requireEvaluateObject(payload, label);
     const status = Number(value.st) || 0;
-    if (value.err) {
-        throw new CommandExecutionError(`Douyin ${label} 请求失败：${value.err}`, COMMENT_SIGN_HINT);
-    }
+    if (value.err) throw buildTransportError(value, label, env);
     if (value.ln === 0) {
         throw new CommandExecutionError(
             `Douyin ${label} 返回空 body（HTTP ${status}）：这是签名没补齐的典型表现，不是「没有数据」`,
@@ -289,6 +489,16 @@ export function readPayload(payload, label) {
     return value;
 }
 
+/** The transport-level failure: original throw + the page state it happened on. */
+export function buildTransportError(value, label, env = null) {
+    const where = describePageEnv(env);
+    const detail = where ? `；${where}` : '';
+    return new CommandExecutionError(
+        `Douyin ${label} 请求失败：${String(value?.err ?? 'unknown')}${detail}`,
+        TRANSPORT_HINT,
+    );
+}
+
 async function requireDouyinSession(page) {
     const cookies = await page.getCookies({ url: DOUYIN_WEB_ORIGIN });
     const names = new Set(cookies.map((cookie) => cookie.name));
@@ -300,34 +510,44 @@ async function requireDouyinSession(page) {
     }
 }
 
+/** Live URL of the page. NOT `page.getCurrentUrl()`: that one replays the last requested URL. */
 async function currentUrlOf(page) {
-    if (typeof page.getCurrentUrl !== 'function') return '';
-    try {
-        return String((await page.getCurrentUrl()) ?? '');
-    } catch {
-        return '';
-    }
+    const env = await readPageEnv(page);
+    return env.href || '';
 }
 
-/** Land the shared tab on https://www.douyin.com/video/<id>. */
-async function openVideoPage(page, id) {
-    const target = buildDouyinVideoUrl(id);
-    const current = await currentUrlOf(page);
-    if (idFromUrl(current) === id) return;
-    await page.goto(target, { settleMs: 2500 });
+/**
+ * Land the shared tab on https://www.douyin.com/video/<id>, best effort.
+ *
+ * Called AFTER ensureDouyinDomain, so the page is already on a loaded douyin
+ * document and a failure to reach the exact video route must not fail the run —
+ * the comment endpoint only needs the domain. Every check here reads the live
+ * document (a cached URL would report success for a navigation that never
+ * happened).
+ */
+async function openVideoPage(page, id, deadline = Date.now() + DOMAIN_NAV_BUDGET_MS) {
     if (idFromUrl(await currentUrlOf(page)) === id) return;
-    // The detail page is a client-side route: give the SPA a moment to land on it.
-    for (let attempt = 0; attempt < 3; attempt += 1) {
-        await page.wait(0.5);
+    if (Date.now() >= deadline) return;
+    const target = buildDouyinVideoUrl(id);
+    try {
+        await page.goto(target, { settleMs: 1200 });
+    } catch (error) {
+        if (DEBUG_TIMING) console.error(`[douyin comments] 视频页导航失败（忽略）：${String((error && error.message) || error)}`);
+        return;
+    }
+    // The detail page is a client-side route: poll for the landed id (capped).
+    for (let attempt = 0; attempt < 8 && Date.now() < deadline; attempt += 1) {
         if (idFromUrl(await currentUrlOf(page)) === id) return;
+        await page.wait(0.5);
     }
 }
 
 /** Follow a v.douyin.com short link in the browser and read the landed id. */
 async function resolveShortLink(page, shortUrl) {
-    await page.goto(shortUrl, { settleMs: 2500 });
+    await page.goto(shortUrl, { settleMs: 1200 });
+    const deadline = Date.now() + DOMAIN_NAV_BUDGET_MS;
     let id = idFromUrl(await currentUrlOf(page));
-    for (let attempt = 0; attempt < 4 && !id; attempt += 1) {
+    for (let attempt = 0; attempt < 20 && !id && Date.now() < deadline; attempt += 1) {
         await page.wait(0.5);
         id = idFromUrl(await currentUrlOf(page));
     }
@@ -384,7 +604,14 @@ cli({
     ],
     func: async (page, kwargs) => {
         const startedAt = Date.now();
+        // Two ledgers, because a cold tab can eat the whole run:
+        //   * `deadline`     — the paging ledger (unchanged), gating pages >= 2.
+        //   * `softDeadline` — opencli kills the command at 60s; the domain guard
+        //                      must reserve PAGE_MIN_MS of it so page 1 always runs.
+        // A slow cold navigation therefore costs pages, never the first result.
         const deadline = startedAt + COMMENT_BUDGET_MS;
+        const softDeadline = startedAt + COMMAND_SOFT_LIMIT_MS;
+        const domainDeadline = Math.min(startedAt + DOMAIN_NAV_BUDGET_MS, softDeadline - PAGE_MIN_MS);
         const limit = normalizeLimit(kwargs.limit, COMMENT_DEFAULT_LIMIT, COMMENT_MAX_LIMIT, 'comments --limit');
         const wantAll = kwargs.all === true;
         const withReplies = kwargs['with-replies'] === true;
@@ -394,16 +621,24 @@ cli({
 
         let id = target.id;
         if (!id) id = await resolveShortLink(page, target.shortUrl);
-        await openVideoPage(page, id);
+        // THE fix: prove the tab is on a loaded douyin.com document BEFORE the
+        // first fetch. On about:blank the absolute endpoint URL is cross-origin
+        // and Chrome throws "Failed to fetch" — the exact bug this guards.
+        await ensureDouyinDomain(page, id, { deadline: domainDeadline });
+        await openVideoPage(page, id, domainDeadline);
         // `goto` resolving is NOT the same as "the signing hook is installed":
         // fire the first request before it lands and the server answers 200 + an
         // empty body. Wait for the determinable signal instead of a fixed sleep.
         await waitForSignReady(page);
 
-        // One page, with the single retry an unsigned answer deserves (see
+        // One page, with the single retry each failure class deserves (see
         // fetchCommentPage): a valid `total:0 + comments:[]` is a real result and
-        // comes back from the FIRST request, never a second one.
-        const fetchPage = (cursor) => fetchCommentPage(page, id, cursor);
+        // comes back from the FIRST request, never a second one. A transport throw
+        // re-arms the domain first — it is never folded into the sign retry.
+        const reArmDomain = () => ensureDouyinDomain(page, id, {
+            deadline: Math.min(softDeadline - PAGE_MIN_MS, Date.now() + DOMAIN_NAV_BUDGET_MS),
+        });
+        const fetchPage = (cursor) => fetchCommentPage(page, id, cursor, { ensureDomain: reArmDomain });
 
         // Page 1 goes first: readable comments already prove the video exists, so
         // a flaky detail endpoint (it can answer HTTP 403 under load) must not be
@@ -528,15 +763,22 @@ cli({
 export const __test__ = {
     buildAwemeProbeEvaluate,
     buildCommentPageEvaluate,
+    buildPageEnvEvaluate,
     buildReplyPreview,
     buildSignReadyEvaluate,
     buildSignRetryError,
+    buildTransportError,
+    describePageEnv,
+    ensureDouyinDomain,
     fetchCommentPage,
     formatShanghaiTime,
     idFromUrl,
+    isDouyinHost,
+    isPageReady,
     isUnsignedPayload,
     mapRow,
     parseTarget,
+    readPageEnv,
     readPayload,
     waitForSignReady,
 };
