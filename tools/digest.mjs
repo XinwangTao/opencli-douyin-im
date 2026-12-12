@@ -67,10 +67,23 @@ const DIGEST_BUDGET_SEC = 180;
 const STATE_FILE = path.join(SCRIPT_DIR, '.digest-state.json');
 const DEFAULT_COMMENT_VIDEOS = 3;
 const MAX_COMMENT_VIDEOS = 10;
+// --comment-videos all: ask `videos` for the whole portfolio in one call.
+const ALL_VIDEOS_LIMIT = 100;
 const DEFAULT_COMMENT_LIMIT = 20;
 const MAX_COMMENT_LIMIT = 50;
 const SEEN_CIDS_CAP = 200;      // per video, oldest dropped first
 const FIRST_RUN_PREVIEW = 5;    // rows listed when there is no baseline yet
+// No baseline for a video yet → read only this many comments to create one. A full
+// page for a video we have never seen would report nothing as new anyway, so the
+// extra requests buy nothing.
+const BASELINE_COMMENT_LIMIT = 5;
+// Per-video hard cap in `--comment-videos all`. One `comments` call measured 8–29s
+// (the cost is the adapter's domain guard + signing-hook wait, not the page count), so
+// without a cap a single slow video could eat the whole 180s budget and starve the
+// remaining ones; at 20s the cap itself was what dropped videos that would have
+// finished. The cap is an upper bound only — the remaining budget still shrinks it.
+// Exceeding it skips that video and says so in 健康 — never silently.
+const COMMENT_VIDEO_CAP_SEC = 30;
 
 const USAGE = `tools\\digest.mjs — 抖音 IM 每日摘要（只读）
 
@@ -85,7 +98,9 @@ const USAGE = `tools\\digest.mjs — 抖音 IM 每日摘要（只读）
   --groups N          最多查几个群的公告（默认 ${MAX_GROUPS}，硬上限 ${MAX_GROUPS}）
   --with-comments     开启「新评论」段（默认就是开的）
   --no-comments       关闭「新评论」段：不输出该段，也不产生任何 comments 请求
-  --comment-videos N  只查最近 N 个作品（默认 ${DEFAULT_COMMENT_VIDEOS}，范围 1~${MAX_COMMENT_VIDEOS}）
+  --comment-videos N  只查最近 N 个作品（默认 ${DEFAULT_COMMENT_VIDEOS}，范围 1~${MAX_COMMENT_VIDEOS}）；
+                      给 all 则覆盖**全部作品**（每个作品用 --stop-at-cid 早停，通常一次请求）
+  --all-comments      同 --comment-videos all（覆盖全部作品）
   --comment-limit M   每个作品取多少条评论（默认 ${DEFAULT_COMMENT_LIMIT}，范围 1~${MAX_COMMENT_LIMIT}）
   -h, --help          本帮助
 
@@ -109,6 +124,12 @@ const USAGE = `tools\\digest.mjs — 抖音 IM 每日摘要（只读）
   * comment_count 为 0 的作品直接跳过，不发 comments 请求；单个作品失败只记进健康段，
     不影响整份摘要（退出码仍为 0）
   * 整体时间预算 ${DIGEST_BUDGET_SEC}s：超预算就停止后续作品，并在健康段写「预算耗尽，只查了 N 个」
+  * --comment-videos all（覆盖全部作品）时的取舍：
+      - 有状态的作品优先查（--stop-at-cid 早停，通常一次请求就完事），没状态的排后面建基线
+      - 每个作品单次上限 ${COMMENT_VIDEO_CAP_SEC}s，超时跳过并记进健康段
+      - 没有基线的作品只抓 ${BASELINE_COMMENT_LIMIT} 条建基线，不全量翻
+      - 健康段每个作品一行，标「早停@cid前8位 / 全量 / 建基线」，汇总行给出
+        「查了 N 个作品（M 个增量 / K 个建基线 / J 个超时跳过）」
   * 同一把目录锁 %USERPROFILE%\\.opencli\\dy-im.lock：最多等 ${LOCK_TIMEOUT_SEC}s，
     锁存在超过 ${LOCK_STALE_SEC / 60} 分钟视为 stale 强删
   * 纯只读：不发送、不回复、不评论、不改任何东西
@@ -174,7 +195,12 @@ function parseArgs(argv) {
         } else if (key === '--no-comments' || key === '-no-comments') {
             opts.comments = false;
         } else if (key === '--comment-videos' || key === '-comment-videos') {
-            opts.commentVideos = parseBoundedInt(take(), '--comment-videos', 1, MAX_COMMENT_VIDEOS);
+            const value = take();
+            opts.commentVideos = String(value).trim().toLowerCase() === 'all'
+                ? 'all'
+                : parseBoundedInt(value, '--comment-videos', 1, MAX_COMMENT_VIDEOS);
+        } else if (key === '--all-comments' || key === '-all-comments') {
+            opts.commentVideos = 'all';
         } else if (key === '--comment-limit' || key === '-comment-limit') {
             opts.commentLimit = parseBoundedInt(take(), '--comment-limit', 1, MAX_COMMENT_LIMIT);
         } else {
@@ -386,6 +412,17 @@ function errorNote(result) {
     return oneLine([code, message].filter(Boolean).join(': '), 120);
 }
 
+// "This video did not finish inside its own cap" — the per-video timeout reaches us
+// two ways: opencli aborts itself on OPENCLI_BROWSER_COMMAND_TIMEOUT (exit TEMPFAIL +
+// "timed out after Ns") or spawnSync kills it (ETIMEDOUT). Both mean "we do not know
+// whether there were new comments", so the video is skipped and named in 健康.
+function isTimeoutFailure(result) {
+    if (!result) return false;
+    if (result.timedOut) return true;
+    if (result.spawnError && /ETIMEDOUT/i.test(String(result.spawnError.code || ''))) return true;
+    return /timed out|超时|时间预算/i.test(String(result.raw || ''));
+}
+
 // ------------------------------------------------------------------- state ---
 // Only used to answer one question: "which comments did I already see?".
 // Shape: { seen_comments: { <aweme_id>: { max_cid_by_time, seen_cids: [] } }, last_run }
@@ -502,6 +539,7 @@ function mergeSeenCids(previous, freshByTime) {
 // video that actually has comments. Never concurrent: every `opencli douyin` call
 // shares one warm tab, so parallelism would corrupt both results.
 function collectNewComments({ opts, run, health, deadlineMs, digestState, firstRun }) {
+    const allMode = opts.commentVideos === 'all';
     const stats = {
         videosListed: 0,
         queried: 0,
@@ -516,15 +554,41 @@ function collectNewComments({ opts, run, health, deadlineMs, digestState, firstR
         stateNote: '',
         latestBaseline: [],
         listed: [],
+        // --comment-videos all 的账本：健康段的汇总行要能看出「查了几个、怎么查的」。
+        allMode,
+        incrementalVideos: 0,   // 有 state → 走 --stop-at-cid（快）
+        baselineRuns: 0,        // 没 state → 只抓 BASELINE_COMMENT_LIMIT 条建基线
+        timedOutVideos: 0,      // 单次上限内没跑完，已跳过
+        stoppedEarlyVideos: 0,  // 早停真的命中了（拿到的确实是增量）
     };
 
-    const videosRun = run(['douyin', 'videos', '--limit', String(opts.commentVideos), '-f', 'json']);
+    // 每条健康记录都能带一句「这次是怎么查的」，所以统一在调用后补。
+    const annotateLast = (tag) => {
+        if (!health.length) return;
+        const last = health[health.length - 1];
+        last.note = [last.note, tag].filter(Boolean).join(' · ');
+    };
+
+    const videosLimit = allMode ? ALL_VIDEOS_LIMIT : opts.commentVideos;
+    const videosRun = run(['douyin', 'videos', '--limit', String(videosLimit), '-f', 'json']);
     if (!(videosRun.env && videosRun.env.ok === true)) {
         return { ...stats, firstRun, fatal: errorNote(videosRun) || `exit ${videosRun.code}` };
     }
 
-    const videos = videosRun.rows.slice(0, opts.commentVideos);
+    let videos = allMode ? videosRun.rows : videosRun.rows.slice(0, opts.commentVideos);
     stats.videosListed = videos.length;
+
+    // 增量优先：有 state 的作品一次请求就能早停（3~5s），没 state 的要建基线（更慢）。
+    // 预算不够时先保证「有新增」的那部分查完 —— 这正是全量覆盖能放心的前提。
+    if (allMode) {
+        const hasStop = (video) => {
+            const id = String(video?.aweme_id ?? '').trim();
+            const prev = id ? digestState.seen_comments[id] : null;
+            return Boolean(prev && String(prev.max_cid_by_time || ''));
+        };
+        // 稳定排序：同类作品保持作品列表的原顺序（新→旧）。
+        videos = [...videos].sort((a, b) => Number(hasStop(b)) - Number(hasStop(a)));
+    }
 
     const nextSeen = { ...digestState.seen_comments };
     const collected = [];   // every unseen row, across videos
@@ -547,23 +611,6 @@ function collectNewComments({ opts, run, health, deadlineMs, digestState, firstR
             break;
         }
 
-        const timeoutSec = Math.max(20, Math.min(
-            Number(process.env.OPENCLI_BROWSER_COMMAND_TIMEOUT) > 0
-                ? Number(process.env.OPENCLI_BROWSER_COMMAND_TIMEOUT)
-                : DEFAULT_BROWSER_TIMEOUT_SEC,
-            Math.floor(remainingMs / 1000),
-        ));
-        // No extra retry layer on purpose: the adapter already waits and retries its
-        // signing hook. A failure here is reported in 健康 and the next video goes on.
-        const res = run(['douyin', 'comments', awemeId, '--limit', String(opts.commentLimit), '-f', 'json'], true, timeoutSec);
-        stats.queried += 1;
-
-        if (!(res.env && res.env.ok === true)) {
-            stats.failures += 1;
-            continue;
-        }
-
-        const rows = res.rows;
         const prev = digestState.seen_comments[awemeId];
         const seenSet = new Set((prev && prev.seen_cids ? prev.seen_cids : []).map(String));
         // No entry for this video = no baseline for it, which happens on the first run
@@ -572,6 +619,60 @@ function collectNewComments({ opts, run, health, deadlineMs, digestState, firstR
         // the health section says so instead of silently swallowing it.
         const hasBaseline = Boolean(prev);
         if (!hasBaseline) stats.baselinedVideos += 1;
+
+        // 早停边界：上次读到的最新一条（按 time）。有它就只读「比它新的」，没有就只能建基线。
+        const stopCid = hasBaseline ? String(prev.max_cid_by_time || '') : '';
+        // 没有基线时只抓 BASELINE_COMMENT_LIMIT 条（首次运行报的就是最近 5 条，抓 20 条是白花时间）。
+        // 这个收窄只在 --comment-videos all 下生效：默认模式（--comment-videos N）的
+        // --comment-limit 语义必须保持原样，否则老调用方会静默少抓。
+        const videoLimit = stopCid || !allMode ? opts.commentLimit : BASELINE_COMMENT_LIMIT;
+
+        const args = ['douyin', 'comments', awemeId, '--limit', String(videoLimit)];
+        if (stopCid) args.push('--stop-at-cid', stopCid);
+        args.push('-f', 'json');
+
+        // 全量模式下把整份预算切成每个作品的一小份：一个慢作品不许吃掉别人的时间。
+        const timeoutSec = allMode
+            ? Math.max(10, Math.min(COMMENT_VIDEO_CAP_SEC, Math.floor(remainingMs / 1000)))
+            : Math.max(20, Math.min(
+                Number(process.env.OPENCLI_BROWSER_COMMAND_TIMEOUT) > 0
+                    ? Number(process.env.OPENCLI_BROWSER_COMMAND_TIMEOUT)
+                    : DEFAULT_BROWSER_TIMEOUT_SEC,
+                Math.floor(remainingMs / 1000),
+            ));
+        // No extra retry layer on purpose: the adapter already waits and retries its
+        // signing hook. A failure here is reported in 健康 and the next video goes on.
+        const res = run(args, true, timeoutSec);
+        stats.queried += 1;
+
+        if (stopCid) stats.incrementalVideos += 1;
+        else stats.baselineRuns += 1;
+
+        // 超时 = 没读完，不能当成「没有新评论」：跳过它，健康段写明白。
+        if (isTimeoutFailure(res)) {
+            stats.failures += 1;
+            stats.timedOutVideos += 1;
+            annotateLast(`超时跳过（>${timeoutSec}s）`);
+            continue;
+        }
+
+        if (!(res.env && res.env.ok === true)) {
+            stats.failures += 1;
+            continue;
+        }
+
+        const rows = res.rows;
+        // 早停结果只出现在行上（adapter 的汇总列，每行重复）；0 行时读不到，
+        // 此时断言「本次没有新增」是安全的：请求成功且没返回任何评论。
+        const stoppedEarly = rows.length > 0 && rows[0].stopped_at_known === true;
+        if (stoppedEarly) stats.stoppedEarlyVideos += 1;
+        annotateLast(!stopCid
+            ? `建基线（--limit ${videoLimit}）`
+            : rows.length === 0
+                ? `早停@${String(stopCid).slice(0, 8)}（无新增）`
+                : stoppedEarly
+                    ? `早停@${String(stopCid).slice(0, 8)}`
+                    : `早停未命中@${String(stopCid).slice(0, 8)}（全量）`);
 
         for (const row of rows) {
             const cid = toCid(row);
@@ -594,8 +695,10 @@ function collectNewComments({ opts, run, health, deadlineMs, digestState, firstR
 
         // Summed across every video, so it only belongs in the 健康 summary line:
         // printed under one video's list it reads as "that video has N more comments".
+        // 早停时 rows[0].total 是整个视频的评论总数，差出来的那些**本来就已经看过**
+        // （就是早停边界本身），说成「未抓取」会误导人去调 --comment-limit。
         const total = Number(rows[0]?.total ?? rows.length);
-        if (Number.isFinite(total) && total > rows.length) {
+        if (!stoppedEarly && Number.isFinite(total) && total > rows.length) {
             stats.beyondWindowTotal += total - rows.length;
         }
 
@@ -738,7 +841,7 @@ function renderCommentSection(lines, result) {
     }
 
     if (result.budgetExhausted) {
-        lines.push(`（预算耗尽，只查了 ${result.queried} 个）`);
+        lines.push(`（预算耗尽，只查了 ${result.queried}/${result.videosListed} 个作品）`);
     }
     if (result.stateNote) lines.push(`（${result.stateNote}）`);
     lines.push('');
@@ -917,9 +1020,18 @@ function buildDigest(opts) {
             const beyondTail = commentResult.beyondWindowTotal > 0
                 ? ` · 另有 ${commentResult.beyondWindowTotal} 条更早的评论未抓取（各视频合计，见 --comment-limit）`
                 : '';
-            lines.push(`- 查了 ${commentResult.queried} 个作品 · 跳过 ${commentResult.skippedZero} 个零评论作品 · 新增 ${newLabel}${beyondTail}`);
+            // 全量覆盖：汇总行必须能看出「查了几个、怎么查的」，否则 19 个作品和 3 个
+            // 作品会渲染成同一句话。
+            const breakdown = commentResult.allMode
+                ? `（${commentResult.incrementalVideos} 个增量 / ${commentResult.baselineRuns} 个建基线`
+                    + ` / ${commentResult.timedOutVideos} 个超时跳过）`
+                : '';
+            lines.push(`- 查了 ${commentResult.queried} 个作品${breakdown} · 跳过 ${commentResult.skippedZero} 个零评论作品 · 新增 ${newLabel}${beyondTail}`);
             if (commentResult.budgetExhausted) {
-                lines.push(`- 预算耗尽，只查了 ${commentResult.queried} 个`);
+                lines.push(
+                    `- 预算耗尽：只查了 ${commentResult.queried}/${commentResult.videosListed} 个作品，`
+                    + '其余未查（下次运行会先补增量）',
+                );
             }
             if (commentResult.failures > 0) {
                 lines.push(`- ${commentResult.failures} 个作品的评论读取失败（已跳过，见上面各条 exit code）`);

@@ -582,8 +582,11 @@ cli({
     name: 'comments',
     access: 'read',
     description: '读取视频评论（一级评论 + 置顶/作者赞标记；--with-replies 附带平台内联的 1~3 条子回复预览），只读。'
-        + '每行一条评论；末尾的 total / has_more 是整次读取的汇总列（每行重复）：total=该视频评论总数，'
-        + 'has_more=true 表示还有没取到的评论（被 --limit / --all 上限截断，或某页被限流没拉到，此时列表不完整）',
+        + '每行一条评论；末尾的 total / has_more / stopped_at_known / scanned 是整次读取的汇总列（每行重复）：'
+        + 'total=该视频评论总数，has_more=true 表示还有没取到的评论（被 --limit / --all 上限截断，或某页被限流没拉到，此时列表不完整）；'
+        + 'stopped_at_known=true 表示用了 --stop-at-cid 且翻到了那条已知评论（此时列表是「比它新的」增量，has_more 恒为 false，'
+        + 'scanned=本次实际扫过的条数，含命中的那条）;'
+        + 'stopped_at_known=false 表示没命中早停 cid（或没给该参数），按 --limit / --all / has_more 正常结束',
     domain: 'www.douyin.com',
     strategy: Strategy.COOKIE,
     navigateBefore: false,
@@ -595,12 +598,16 @@ cli({
         { name: 'target', positional: true, required: true, help: '视频 ID、视频链接（douyin.com/video/<id>、/note/<id>）或 v.douyin.com 短链' },
         { name: 'limit', type: 'int', default: COMMENT_DEFAULT_LIMIT, help: '最多返回多少条一级评论（1~500，默认 50）' },
         { name: 'all', type: 'bool', default: false, help: '翻到 has_more=0 为止（仍受 500 条上限保护）' },
+        { name: 'stop-at-cid', type: 'string', default: '', help: '早停：翻页时遇到该 cid 立即停止（不返回它，也不返回更早的评论）；与 --all 互斥' },
         { name: 'with-replies', type: 'bool', default: false, help: '额外输出 reply_preview（平台内联的子回复预览，最多 200 字）' },
     ],
     // Order matters: the summary columns stay last so the readable fields lead.
+    // `stopped_at_known` / `scanned` MUST stay here: opencli's convention audit
+    // (`adapter check`) fails a command whose rows emit keys absent from `columns`
+    // (rule silent-column-drop), and `-f table` would silently drop them.
     columns: [
         'index', 'cid', 'user', 'text', 'likes', 'replies', 'time', 'ip', 'pinned', 'author_digged',
-        'reply_preview', 'total', 'has_more',
+        'reply_preview', 'total', 'has_more', 'stopped_at_known', 'scanned',
     ],
     func: async (page, kwargs) => {
         const startedAt = Date.now();
@@ -614,6 +621,17 @@ cli({
         const domainDeadline = Math.min(startedAt + DOMAIN_NAV_BUDGET_MS, softDeadline - PAGE_MIN_MS);
         const limit = normalizeLimit(kwargs.limit, COMMENT_DEFAULT_LIMIT, COMMENT_MAX_LIMIT, 'comments --limit');
         const wantAll = kwargs.all === true;
+        const stopAtCid = String(kwargs['stop-at-cid'] ?? '').trim();
+        // Mutually exclusive on purpose: --stop-at-cid means "stop at the first
+        // already-seen comment" (an incremental read), --all means "page until the
+        // server runs out" (a full read). Honouring both would silently do one of
+        // the two, so the conflict is a usage error, decided before any browser work.
+        if (stopAtCid && wantAll) {
+            throw new ArgumentError(
+                'douyin comments --stop-at-cid 与 --all 互斥：--stop-at-cid 是「翻到这条已知 cid 就停」（增量读），'
+                + '--all 是「翻到底」（全量读）。要早停就去掉 --all；要全量就去掉 --stop-at-cid',
+            );
+        }
         const withReplies = kwargs['with-replies'] === true;
         const target = parseTarget(kwargs.target);
 
@@ -683,6 +701,12 @@ cli({
         let listTotal = 0;
         let retries = 0;
         let truncated = false;
+        // Early-stop ledger, reported per row (opencli renders a plain object as ONE
+        // row, so run-level data only survives as repeated columns).
+        //   stoppedAtKnown — the --stop-at-cid boundary was reached.
+        //   scanned        — comments this run actually looked at, the boundary included.
+        let stoppedAtKnown = false;
+        let scanned = 0;
         let pagePayload = firstPage;
 
         while (pagePayload) {
@@ -698,6 +722,15 @@ cli({
                     break;
                 }
                 const cid = String(row?.id || '');
+                // Comments are time-descending, so the first known cid proves every
+                // later row is older than what the caller already saw. Stop here and
+                // return neither the boundary nor anything after it — this is what
+                // turns "monitor a video" from a full read into one page.
+                scanned += 1;
+                if (stopAtCid && cid === stopAtCid) {
+                    stoppedAtKnown = true;
+                    break;
+                }
                 if (cid && seen.has(cid)) continue;
                 if (cid) seen.add(cid);
                 collected.push(row);
@@ -706,9 +739,11 @@ cli({
             if (DEBUG_TIMING) {
                 console.error(
                     `[douyin comments] page=${pages} cursor=${cursor} rows=${rows.length}`
-                    + ` new=${collected.length - before} api_more=${more} total=${listTotal}`,
+                    + ` new=${collected.length - before} api_more=${more} total=${listTotal}`
+                    + `${stoppedAtKnown ? ` stop_at_known=${stopAtCid}` : ''}`,
                 );
             }
+            if (stoppedAtKnown) break;
             // A page that comes back empty — or repeats a window already collected —
             // while the server still claims has_more is throttling, not "the end".
             // Retry the SAME cursor: advancing past it would silently skip that
@@ -751,11 +786,17 @@ cli({
         // for a missing video, CommandExecutionError=1 for signing/API errors), and
         // only a read that genuinely succeeded can reach this empty array.
         const total = listTotal > 0 ? listTotal : detailCount;
-        const hasMore = more === true || truncated;
+        // An early stop is not a truncation: the caller asked for "everything newer
+        // than this cid" and got exactly that, so has_more (documented as "the list
+        // is incomplete because of a cap or a throttle") stays false. `stopped_at_known`
+        // and `scanned` are what say where the read stopped and how far it went.
+        const hasMore = stoppedAtKnown ? false : (more === true || truncated);
         return collected.map((row, index) => ({
             ...mapRow(row, index, withReplies),
             total,
             has_more: hasMore,
+            stopped_at_known: stoppedAtKnown,
+            scanned,
         }));
     },
 });

@@ -26,3 +26,10 @@ out/
 # digest comment baseline: losing it means re-reporting the same comments as "new"
 .digest-state.json
 .digest-state.json.tmp-*
+
+# comment archive (tools/archive.mjs): local-only data, never commit
+tools/.archive/
+
+# bench baseline (tools/bench.mjs): real group names / aweme ids + machine-specific timings
+tools/bench-baseline.json
+tools/bench-baseline.json.tmp-*
